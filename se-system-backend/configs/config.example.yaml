@@ -1,0 +1,67 @@
+app:
+  name: smart-home-system
+  env: dev
+
+http:
+  host: 0.0.0.0
+  port: 8080
+  read_timeout: 10s
+  write_timeout: 10s
+  idle_timeout: 60s
+  shutdown_timeout: 10s
+
+ide:
+  base_url: http://42.240.132.79:8443
+  password: root@2025
+
+baas:
+  database_capacity_gb: 10
+  object_storage_capacity_gb: 50
+  minio:
+    endpoint: 127.0.0.1:9000
+    access_key: minioadmin
+    secret_key: change_me
+    use_ssl: false
+
+websocket:
+  device_status_path: /api/v1/ws/device-status
+  broadcast_interval: 3s
+  handshake_timeout: 5s
+  enable_status_channel: true
+
+mysql:
+  host: 127.0.0.1
+  port: 3306
+  user: root
+  password: change_me
+  dbname: smart_home_system
+  params: charset=utf8mb4&parseTime=True&loc=Local
+  max_idle_conns: 10
+  max_open_conns: 50
+  conn_max_lifetime: 30m
+
+redis:
+  addr: 127.0.0.1:6379
+  password: change_me
+  db: 0
+  dial_timeout: 5s
+  read_timeout: 3s
+  write_timeout: 3s
+
+log:
+  level: info
+  format: console
+
+jwt:
+  secret: change_me
+  issuer: smart-home-system
+  access_ttl: 2h
+  refresh_ttl: 168h
+
+casbin:
+  model_path: ./configs/rbac_model.conf
+
+bootstrap:
+  admin_username: admin
+  admin_password: change_me
+  admin_display_name: 系统管理员

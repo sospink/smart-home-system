@@ -1,0 +1,19 @@
+# 二进制产物
+/bin/
+/dist/
+
+# 日志
+/logs/
+*.log
+
+# 本地配置
+/configs/config.yaml
+/configs/config.local.yaml
+
+# 环境变量
+.env
+.env.local
+
+# IDE
+.DS_Store
+

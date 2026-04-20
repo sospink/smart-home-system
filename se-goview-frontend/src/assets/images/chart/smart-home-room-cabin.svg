@@ -1,0 +1,22 @@
+<svg width="320" height="180" viewBox="0 0 320 180" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="320" height="180" rx="18" fill="#081223"/>
+  <rect x="12" y="12" width="296" height="156" rx="14" fill="url(#bg)"/>
+  <text x="24" y="38" fill="#F4F8FF" font-size="16" font-weight="700">房间状态舱</text>
+  <text x="24" y="56" fill="#8FB7FF" font-size="10">客厅 / 主卧 / 厨房 / 书房</text>
+  <rect x="24" y="72" width="126" height="40" rx="10" fill="#10203A" stroke="#234B82"/>
+  <rect x="170" y="72" width="126" height="40" rx="10" fill="#10203A" stroke="#234B82"/>
+  <rect x="24" y="122" width="126" height="28" rx="10" fill="#0C1A30"/>
+  <rect x="170" y="122" width="126" height="28" rx="10" fill="#0C1A30"/>
+  <text x="36" y="91" fill="#EAF3FF" font-size="12" font-weight="600">客厅</text>
+  <text x="36" y="106" fill="#73F0FF" font-size="10">24.6°C / 51% / 回家模式</text>
+  <text x="182" y="91" fill="#EAF3FF" font-size="12" font-weight="600">主卧</text>
+  <text x="182" y="106" fill="#5FE3B2" font-size="10">23.4°C / 55% / 睡眠模式</text>
+  <text x="36" y="140" fill="#CFE4FF" font-size="10">厨房 25.1°C / 待机</text>
+  <text x="182" y="140" fill="#CFE4FF" font-size="10">书房 24.1°C / 阅读模式</text>
+  <defs>
+    <linearGradient id="bg" x1="160" y1="12" x2="160" y2="168" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#102344"/>
+      <stop offset="1" stop-color="#0A1630"/>
+    </linearGradient>
+  </defs>
+</svg>

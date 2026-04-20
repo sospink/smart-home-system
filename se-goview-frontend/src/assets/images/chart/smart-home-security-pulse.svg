@@ -1,0 +1,21 @@
+<svg width="320" height="180" viewBox="0 0 320 180" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="320" height="180" rx="18" fill="#081223"/>
+  <rect x="12" y="12" width="296" height="156" rx="14" fill="url(#bg)"/>
+  <text x="24" y="38" fill="#F4F8FF" font-size="16" font-weight="700">安防告警脉冲面板</text>
+  <text x="24" y="56" fill="#8FB7FF" font-size="10">烟雾 / 门磁 / 漏水 / 离线设备</text>
+  <circle cx="66" cy="102" r="22" stroke="#FF7F7F" stroke-width="2"/>
+  <circle cx="66" cy="102" r="30" stroke="#FF7F7F" stroke-opacity="0.28"/>
+  <text x="60" y="107" fill="#FF7F7F" font-size="16" font-weight="700">1</text>
+  <text x="102" y="98" fill="#EAF3FF" font-size="12" font-weight="600">烟雾告警</text>
+  <text x="102" y="113" fill="#CFE4FF" font-size="10">厨房探测器触发</text>
+  <circle cx="66" cy="140" r="16" stroke="#FFD46B" stroke-width="2"/>
+  <text x="60" y="145" fill="#FFD46B" font-size="14" font-weight="700">2</text>
+  <text x="102" y="138" fill="#EAF3FF" font-size="12" font-weight="600">门磁异常</text>
+  <text x="102" y="153" fill="#CFE4FF" font-size="10">玄关窗磁离线</text>
+  <defs>
+    <linearGradient id="bg" x1="160" y1="12" x2="160" y2="168" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#102344"/>
+      <stop offset="1" stop-color="#0A1630"/>
+    </linearGradient>
+  </defs>
+</svg>

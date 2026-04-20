@@ -1,0 +1,30 @@
+.runtime/
+
+# 系统与编辑器垃圾文件
+.DS_Store
+**/.DS_Store
+*.log
+*.pid
+
+# 本地 AI / 自动化工具目录
+.agents/
+.claude/
+.playwright-cli/
+
+# 前端构建与依赖产物
+**/node_modules/
+**/dist/
+**/.vite/
+**/*.tsbuildinfo
+coverage/
+
+# 后端运行产物与上传目录
+se-system-backend/static/uploads/
+
+# 参考资料与非交付目录
+awesome-design-md/
+design-md-library/
+
+# 本地报告与非源码资料
+工业级全屋智能中枢控制系统_深度调研报告.docx
+
