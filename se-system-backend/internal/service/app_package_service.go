@@ -406,7 +406,7 @@ func buildPackageCode(projectCode string) string {
 		trimmed = "package"
 	}
 
-	return fmt.Sprintf("pkg-%s-%d", trimmed, time.Now().Unix())
+	return fmt.Sprintf("pkg-%s-%d", trimmed, time.Now().UnixNano())
 }
 
 // buildPackageSummary 负责整理打包结果摘要。

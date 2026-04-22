@@ -173,7 +173,7 @@ export function DeviceModelsPage() {
           />
         ) : null}
         <Typography.Text type="secondary">
-          当前页面支持定义设备属性、功能点和事件模型，用于后续低代码工作台、实时监控与设备接入能力复用。
+          当前页面支持定义设备属性、功能点和事件模型，用于后续低代码编辑器、实时监控与设备接入能力复用。
         </Typography.Text>
       </ProCard>
 

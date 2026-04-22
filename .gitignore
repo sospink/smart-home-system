@@ -19,6 +19,7 @@
 coverage/
 
 # 后端运行产物与上传目录
+se-system-backend/static/amis-sdk/
 se-system-backend/static/uploads/
 
 # 参考资料与非交付目录
@@ -27,4 +28,3 @@ design-md-library/
 
 # 本地报告与非源码资料
 工业级全屋智能中枢控制系统_深度调研报告.docx
-

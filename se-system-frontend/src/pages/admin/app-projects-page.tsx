@@ -18,8 +18,7 @@ import { useNavigate } from 'react-router-dom'
 import { getRequestErrorDescription } from '../../lib/request'
 import { createProject, exportProject, importProjects, listProjects, updateProject } from '../../services/projects'
 import { useAuthStore } from '../../stores/auth-store'
-import { useEditorWorkspaceStore } from '../../stores/editor-workspace-store'
-import type { AppProjectItem, AppProjectPayload } from '../../types/api'
+import type { AppProjectItem, AppProjectPayload, AppProjectLowCodePage, ImportProjectsPayload } from '../../types/api'
 
 interface ProjectFilters {
   keyword: string
@@ -50,13 +49,19 @@ function normalizeProjectCode(value: string) {
     .replace(/^-+|-+$/g, '')
 }
 
-function parseImportPayload(payload: string): AppProjectPayload[] {
-  const parsed = JSON.parse(payload) as AppProjectPayload[] | { projects: AppProjectPayload[] }
+function parseImportPayload(payload: string): ImportProjectsPayload['projects'] {
+  const parsed = JSON.parse(payload) as
+    | AppProjectPayload[]
+    | { projects: AppProjectPayload[] }
+    | { project: AppProjectPayload; low_code_page?: AppProjectLowCodePage }
   if (Array.isArray(parsed)) {
     return parsed
   }
-  if (parsed && Array.isArray(parsed.projects)) {
+  if (parsed && 'projects' in parsed && Array.isArray(parsed.projects)) {
     return parsed.projects
+  }
+  if (parsed && 'project' in parsed && parsed.project) {
+    return [{ ...parsed.project, low_code_page: parsed.low_code_page }]
   }
   throw new Error('导入 JSON 格式不正确')
 }
@@ -66,8 +71,6 @@ export function AppProjectsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((state) => state.user)
-  const setProjectName = useEditorWorkspaceStore((state) => state.setProjectName)
-  const setTargetType = useEditorWorkspaceStore((state) => state.setTargetType)
 
   const [filters, setFilters] = useState<ProjectFilters>(initialFilters)
   const [pagination, setPagination] = useState<PaginationState>({ current: 1, pageSize: 10 })
@@ -148,9 +151,7 @@ export function AppProjectsPage() {
   }
 
   const handleContinueBuild = (project: AppProjectItem) => {
-    setProjectName(project.name)
-    setTargetType(project.target_type)
-    navigate('/ide/editor')
+    navigate(`/ide/editor?projectId=${project.id}`)
     message.success(`已切换到项目“${project.name}”继续开发`)
   }
 

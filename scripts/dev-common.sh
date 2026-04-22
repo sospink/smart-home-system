@@ -8,19 +8,37 @@ BIN_DIR="$RUNTIME_DIR/bin"
 
 BACKEND_DIR="$ROOT_DIR/se-system-backend"
 FRONTEND_DIR="$ROOT_DIR/se-system-frontend"
+AMIS_DIR="$ROOT_DIR/se-amis-editor-frontend"
 
 BACKEND_PID_FILE="$RUNTIME_DIR/backend.pid"
 FRONTEND_PID_FILE="$RUNTIME_DIR/frontend.pid"
+AMIS_PID_FILE="$RUNTIME_DIR/amis.pid"
 
 BACKEND_LOG_FILE="$LOG_DIR/backend.log"
 FRONTEND_LOG_FILE="$LOG_DIR/frontend.log"
+AMIS_LOG_FILE="$LOG_DIR/amis.log"
 BACKEND_BIN_FILE="$BIN_DIR/smart-home-backend"
 
 BACKEND_HEALTH_URL="http://127.0.0.1:8080/healthz"
 FRONTEND_HEALTH_URL="http://127.0.0.1:5173/login"
+AMIS_HEALTH_URL="http://127.0.0.1:18083/"
 
 ensure_runtime_dirs() {
   mkdir -p "$LOG_DIR" "$BIN_DIR"
+}
+
+sync_amis_sdk_assets() {
+  local source_dir="$AMIS_DIR/node_modules/amis/sdk"
+  local target_dir="$BACKEND_DIR/static/amis-sdk"
+
+  if [[ ! -d "$source_dir" ]]; then
+    echo "未找到 Amis SDK 资源目录：$source_dir，请先在 se-amis-editor-frontend 执行 pnpm install"
+    return 0
+  fi
+
+  mkdir -p "$target_dir"
+  rsync -a --delete "$source_dir/" "$target_dir/"
+  echo "已同步公开 H5 所需 Amis SDK 资源到：$target_dir"
 }
 
 load_backend_defaults() {

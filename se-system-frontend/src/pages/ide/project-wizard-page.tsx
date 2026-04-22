@@ -19,7 +19,6 @@ import { useNavigate } from "react-router-dom";
 import { createProject } from "../../services/projects";
 import { listTemplates } from "../../services/templates";
 import { useAuthStore } from "../../stores/auth-store";
-import { useEditorWorkspaceStore } from "../../stores/editor-workspace-store";
 import type { AppProjectPayload } from "../../types/api";
 
 interface WizardFormValues {
@@ -44,8 +43,6 @@ export function ProjectWizardPage() {
   const { message } = App.useApp();
   const navigate = useNavigate();
   const user = useAuthStore((state) => state.user);
-  const setProjectName = useEditorWorkspaceStore((state) => state.setProjectName);
-  const setTargetType = useEditorWorkspaceStore((state) => state.setTargetType);
   const [form] = Form.useForm<WizardFormValues>();
   const watchedTemplateName = Form.useWatch("template_name", form);
   const [currentStep, setCurrentStep] = useState(0);
@@ -60,10 +57,8 @@ export function ProjectWizardPage() {
   const createMutation = useMutation({
     mutationFn: (payload: AppProjectPayload) => createProject(payload),
     onSuccess: (project) => {
-      setProjectName(project.name);
-      setTargetType(project.target_type);
       message.success(`已创建${project.target_type}项目“${project.name}”`);
-      navigate("/ide/editor");
+      navigate(`/ide/editor?projectId=${project.id}`);
     },
     onError: () => {
       message.error("创建项目失败，请检查项目编码是否重复");

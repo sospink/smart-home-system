@@ -816,6 +816,10 @@ export interface AppProjectItem {
   updated_at: string;
 }
 
+export interface AppProjectLowCodePage {
+  schema_json: string;
+}
+
 export interface AppProjectListParams {
   page?: number;
   pageSize?: number;
@@ -842,12 +846,26 @@ export interface AppProjectPayload {
 }
 
 export interface ImportProjectsPayload {
-  projects: AppProjectPayload[];
+  projects: Array<AppProjectPayload & { low_code_page?: AppProjectLowCodePage }>;
 }
 
 export interface ImportProjectsResult {
   imported: number;
   items: AppProjectItem[];
+}
+
+export interface AmisSSOTicketResult {
+  ticket: string;
+  expiresIn: number;
+}
+
+export interface AmisProjectPageResult {
+  project: AppProjectItem;
+  schema_json: string;
+  component_count: number;
+  last_saved_at: string;
+  has_custom_schema: boolean;
+  editor_status: string;
 }
 
 export interface SwitchTenantResponse {
@@ -944,6 +962,7 @@ export interface AppProjectVersionSnapshot {
   domain: string;
   latest_version: string;
   last_published_at?: string;
+  low_code_page?: AppProjectLowCodePage;
 }
 
 export interface AppProjectVersionItem {
@@ -1069,6 +1088,23 @@ export interface AppReleasePayload {
   environment?: string;
   published_by?: string;
   summary?: string;
+}
+
+export interface QuickPublishPayload {
+  version?: string;
+  environment?: string;
+  summary?: string;
+  published_by?: string;
+}
+
+export interface QuickPublishResult {
+  version: AppProjectVersionItem;
+  package: AppPackageItem;
+  release: AppReleaseItem;
+  access_url: string;
+  share_url: string;
+  release_code: string;
+  qr_url: string;
 }
 
 export interface DataCollectionSummary {

@@ -37,19 +37,25 @@ type ProjectVersionInput struct {
 
 // ProjectVersionSnapshot 描述版本快照中保存的项目结构。
 type ProjectVersionSnapshot struct {
-	Name            string `json:"name"`
-	ProjectCode     string `json:"project_code"`
-	TargetType      string `json:"target_type"`
-	Status          string `json:"status"`
-	TemplateName    string `json:"template_name"`
-	ModuleCount     int    `json:"module_count"`
-	ComponentCount  int    `json:"component_count"`
-	OwnerName       string `json:"owner_name"`
-	Description     string `json:"description"`
-	EntryPath       string `json:"entry_path"`
-	Domain          string `json:"domain"`
-	LatestVersion   string `json:"latest_version"`
-	LastPublishedAt string `json:"last_published_at,omitempty"`
+	Name            string                             `json:"name"`
+	ProjectCode     string                             `json:"project_code"`
+	TargetType      string                             `json:"target_type"`
+	Status          string                             `json:"status"`
+	TemplateName    string                             `json:"template_name"`
+	ModuleCount     int                                `json:"module_count"`
+	ComponentCount  int                                `json:"component_count"`
+	OwnerName       string                             `json:"owner_name"`
+	Description     string                             `json:"description"`
+	EntryPath       string                             `json:"entry_path"`
+	Domain          string                             `json:"domain"`
+	LatestVersion   string                             `json:"latest_version"`
+	LastPublishedAt string                             `json:"last_published_at,omitempty"`
+	LowCodePage     *ProjectVersionLowCodePageSnapshot `json:"low_code_page,omitempty"`
+}
+
+// ProjectVersionLowCodePageSnapshot 描述版本快照中的低代码页面内容。
+type ProjectVersionLowCodePageSnapshot struct {
+	SchemaJSON string `json:"schema_json"`
 }
 
 // ProjectVersionItem 描述版本控制页需要展示的版本列表项。
@@ -209,7 +215,7 @@ func (s *ProjectVersionService) CreateVersion(
 			return fmt.Errorf("更新项目当前版本失败: %w", err)
 		}
 
-		snapshotContent, err := marshalProjectVersionSnapshot(project)
+		snapshotContent, err := marshalProjectVersionSnapshot(tx, project)
 		if err != nil {
 			return err
 		}
@@ -423,8 +429,8 @@ func (s *ProjectVersionService) findVersionByID(
 }
 
 // marshalProjectVersionSnapshot 负责把项目状态序列化为版本快照。
-func marshalProjectVersionSnapshot(project model.AppProject) (string, error) {
-	snapshot := buildProjectVersionSnapshot(project)
+func marshalProjectVersionSnapshot(tx *gorm.DB, project model.AppProject) (string, error) {
+	snapshot := buildProjectVersionSnapshot(tx, project)
 	content, err := json.Marshal(snapshot)
 	if err != nil {
 		return "", fmt.Errorf("序列化版本快照失败: %w", err)
@@ -444,7 +450,7 @@ func parseProjectVersionSnapshot(raw string) (ProjectVersionSnapshot, error) {
 }
 
 // buildProjectVersionSnapshot 负责从项目模型构造版本快照。
-func buildProjectVersionSnapshot(project model.AppProject) ProjectVersionSnapshot {
+func buildProjectVersionSnapshot(tx *gorm.DB, project model.AppProject) ProjectVersionSnapshot {
 	snapshot := ProjectVersionSnapshot{
 		Name:           project.Name,
 		ProjectCode:    project.ProjectCode,
@@ -462,6 +468,17 @@ func buildProjectVersionSnapshot(project model.AppProject) ProjectVersionSnapsho
 
 	if project.LastPublishedAt != nil {
 		snapshot.LastPublishedAt = project.LastPublishedAt.Format(time.RFC3339)
+	}
+
+	if tx != nil {
+		var page model.AppProjectLowcodePage
+		if err := tx.
+			Where("project_id = ?", project.ID).
+			First(&page).Error; err == nil && strings.TrimSpace(page.SchemaJSON) != "" {
+			snapshot.LowCodePage = &ProjectVersionLowCodePageSnapshot{
+				SchemaJSON: page.SchemaJSON,
+			}
+		}
 	}
 
 	return snapshot

@@ -17,13 +17,15 @@ import (
 type ProjectService struct {
 	db    *gorm.DB
 	redis *redis.Client
+	amis  *AmisService
 }
 
 // NewProjectService 负责创建应用项目服务。
-func NewProjectService(db *gorm.DB, redisClient *redis.Client) *ProjectService {
+func NewProjectService(db *gorm.DB, redisClient *redis.Client, amisService *AmisService) *ProjectService {
 	return &ProjectService{
 		db:    db,
 		redis: redisClient,
+		amis:  amisService,
 	}
 }
 
@@ -83,6 +85,12 @@ type ProjectInput struct {
 	LatestVersion  string `json:"latest_version"`
 }
 
+// ProjectImportInput 描述导入应用项目及其低代码页面时的完整输入结构。
+type ProjectImportInput struct {
+	ProjectInput
+	LowCodePage *AmisProjectImportPayload `json:"low_code_page"`
+}
+
 // ProjectImportResult 描述应用项目导入后的结果摘要。
 type ProjectImportResult struct {
 	Imported int               `json:"imported"`
@@ -91,8 +99,9 @@ type ProjectImportResult struct {
 
 // ProjectExportPayload 描述导出到文件中的应用项目结构。
 type ProjectExportPayload struct {
-	ExportedAt string          `json:"exported_at"`
-	Project    ProjectListItem `json:"project"`
+	ExportedAt  string                    `json:"exported_at"`
+	Project     ProjectListItem           `json:"project"`
+	LowCodePage *AmisProjectExportPayload `json:"low_code_page,omitempty"`
 }
 
 // ListProjects 负责按条件返回应用项目分页结果。
@@ -232,9 +241,26 @@ func (s *ProjectService) DeleteProject(ctx context.Context, projectID uint) erro
 		return err
 	}
 
+	var project model.AppProject
 	if err := s.db.WithContext(ctx).
-		Where("tenant_code = ?", currentTenantCode).
-		Delete(&model.AppProject{}, projectID).Error; err != nil {
+		Where("id = ? AND tenant_code = ?", projectID, currentTenantCode).
+		First(&project).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return newAccessError("当前工作空间下未找到目标应用项目")
+		}
+
+		return fmt.Errorf("查询应用项目失败: %w", err)
+	}
+
+	// 删除项目前先清理关联的低代码页面，避免残留孤儿记录。
+	if s.amis != nil {
+		if err := s.amis.DeleteProjectPageByProjectID(ctx, project.ID); err != nil {
+			return err
+		}
+	}
+
+	if err := s.db.WithContext(ctx).
+		Delete(&project).Error; err != nil {
 		return fmt.Errorf("删除应用项目失败: %w", err)
 	}
 
@@ -252,6 +278,34 @@ func (s *ProjectService) ImportProjects(
 		project, err := s.CreateProject(ctx, input)
 		if err != nil {
 			return nil, err
+		}
+
+		imported = append(imported, *project)
+	}
+
+	return &ProjectImportResult{
+		Imported: len(imported),
+		Items:    imported,
+	}, nil
+}
+
+// ImportProjectBundles 负责批量导入包含低代码页面的完整项目。
+func (s *ProjectService) ImportProjectBundles(
+	ctx context.Context,
+	inputs []ProjectImportInput,
+) (*ProjectImportResult, error) {
+	imported := make([]ProjectListItem, 0, len(inputs))
+
+	for _, input := range inputs {
+		project, err := s.CreateProject(ctx, input.ProjectInput)
+		if err != nil {
+			return nil, err
+		}
+
+		if s.amis != nil {
+			if err := s.amis.RestoreProjectPage(ctx, project.ID, input.LowCodePage, project.OwnerName); err != nil {
+				return nil, err
+			}
 		}
 
 		imported = append(imported, *project)
@@ -283,6 +337,13 @@ func (s *ProjectService) ExportProject(ctx context.Context, projectID uint) ([]b
 	exportPayload := ProjectExportPayload{
 		ExportedAt: time.Now().Format(time.RFC3339),
 		Project:    toProjectListItem(project),
+	}
+	if s.amis != nil {
+		lowCodePage, err := s.amis.BuildProjectExportPayload(ctx, uint(projectID), currentTenantCode)
+		if err != nil {
+			return nil, "", err
+		}
+		exportPayload.LowCodePage = lowCodePage
 	}
 
 	content, err := json.MarshalIndent(exportPayload, "", "  ")

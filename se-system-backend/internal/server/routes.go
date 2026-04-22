@@ -22,6 +22,7 @@ import (
 // Services 汇总当前 HTTP 层需要依赖的服务。
 type Services struct {
 	Auth            *service.AuthService
+	Amis            *service.AmisService
 	Goview          *service.GoviewService
 	Roles           *service.RoleService
 	Tenants         *service.TenantService
@@ -47,6 +48,7 @@ type Services struct {
 }
 
 const goviewSessionCookieName = "goview_session"
+const amisSessionCookieName = "amis_session"
 
 // goviewOK 负责返回 GoView 规范的成功响应。
 func goviewOK(c *gin.Context, data any) {
@@ -98,6 +100,7 @@ func RegisterAPIRoutes(
 		api.GET("/ws/device-status", handler.connectDeviceStatusStream)
 	}
 	api.GET("/ide/session-init", handler.initOnlineIDESession)
+	api.Any("/h5/proxy", handler.proxyH5ReadOnlyData)
 
 	protected := api.Group("")
 	protected.Use(authMiddleware, casbinMiddleware)
@@ -202,6 +205,7 @@ func RegisterAPIRoutes(
 		protected.GET("/packages/:code/download", handler.downloadPackage)
 		protected.GET("/releases", handler.listReleases)
 		protected.POST("/releases", handler.createRelease)
+		protected.POST("/apps/projects/:id/quick-publish", handler.quickPublishProject)
 
 		protected.GET("/audit/logs", handler.listAuditLogs)
 	}
@@ -241,6 +245,32 @@ func RegisterAPIRoutes(
 	}
 
 	router.Static("/static/uploads/goview", "./static/uploads/goview")
+	router.Static("/amis-sdk", "./static/amis-sdk")
+	router.GET("/h5/:releaseCode", handler.serveH5Page)
+
+	amisPublic := router.Group("/api/amis")
+	amisPublic.Use(auditMiddleware)
+	{
+		sys := amisPublic.Group("/sys")
+		sys.POST("/sso-login", handler.amisSSOLogin)
+		sys.GET("/session", handler.amisGetSession)
+	}
+
+	amisSSO := router.Group("/api/amis")
+	amisSSO.Use(auditMiddleware, authMiddleware)
+	{
+		sys := amisSSO.Group("/sys")
+		sys.POST("/sso-ticket", handler.amisCreateSSOTicket)
+	}
+
+	amisProtected := router.Group("/api/amis")
+	amisProtected.Use(auditMiddleware, handler.amisAuthMiddleware())
+	{
+		projectGroup := amisProtected.Group("/project")
+		projectGroup.GET("/page", handler.amisGetProjectPage)
+		projectGroup.POST("/page/save", handler.amisSaveProjectPage)
+		projectGroup.POST("/page/reset", handler.amisResetProjectPage)
+	}
 }
 
 // NewAuthzMiddleware 负责构造 HTTP 层使用的 Casbin 中间件。
@@ -529,8 +559,13 @@ type projectRequest struct {
 	LatestVersion  string `json:"latest_version"`
 }
 
+type projectImportRequest struct {
+	projectRequest
+	LowCodePage *service.AmisProjectImportPayload `json:"low_code_page"`
+}
+
 type importProjectsRequest struct {
-	Projects []projectRequest `json:"projects" binding:"required,min=1"`
+	Projects []projectImportRequest `json:"projects" binding:"required,min=1"`
 }
 
 type projectVersionRequest struct {
@@ -568,6 +603,13 @@ type releaseRequest struct {
 	Environment   string `json:"environment"`
 	PublishedBy   string `json:"published_by"`
 	Summary       string `json:"summary"`
+}
+
+type quickPublishRequest struct {
+	Version     string `json:"version"`
+	Environment string `json:"environment"`
+	Summary     string `json:"summary"`
+	PublishedBy string `json:"published_by"`
 }
 
 type releaseListQuery struct {
@@ -632,6 +674,23 @@ type goviewRegisterRequest struct {
 
 type goviewSSOLoginRequest struct {
 	Ticket string `json:"ticket" binding:"required"`
+}
+
+type amisSSOLoginRequest struct {
+	Ticket string `json:"ticket" binding:"required"`
+}
+
+type amisProjectPageQuery struct {
+	ProjectID uint `form:"projectId" binding:"required"`
+}
+
+type amisProjectPageSaveRequest struct {
+	ProjectID  uint   `json:"project_id" binding:"required"`
+	SchemaJSON string `json:"schema_json" binding:"required"`
+}
+
+type amisProjectPageResetRequest struct {
+	ProjectID uint `json:"project_id" binding:"required"`
 }
 
 type goviewProjectCreateRequest struct {
@@ -754,6 +813,51 @@ func (h *apiHandler) goviewAuthMiddleware() gin.HandlerFunc {
 	}
 }
 
+// amisAuthMiddleware 负责兼容 Amis Header、Amis Cookie 与主平台 Bearer 三种鉴权来源。
+func (h *apiHandler) amisAuthMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var (
+			tokenString string
+			claims      *auth.Claims
+			err         error
+		)
+
+		// 优先读取 Amis 自己的 Header，兼容子系统内部请求。
+		tokenString = strings.TrimSpace(c.GetHeader("amis-token"))
+		if tokenString == "" {
+			// 若 Header 不存在，则回退到 Amis 单点登录 Cookie。
+			tokenString, _ = c.Cookie(amisSessionCookieName)
+			tokenString = strings.TrimSpace(tokenString)
+		}
+		if tokenString == "" {
+			// 主平台入口页仍沿用 Bearer Token，这里额外兜底兼容。
+			authorization := strings.TrimSpace(c.GetHeader("Authorization"))
+			parts := strings.SplitN(authorization, " ", 2)
+			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+				tokenString = strings.TrimSpace(parts[1])
+			}
+		}
+
+		if tokenString == "" {
+			goviewFail(c, 401, "未登录或 Token 已过期")
+			c.Abort()
+			return
+		}
+
+		claims, err = h.services.Auth.ParseAccessToken(tokenString)
+		if err != nil {
+			goviewFail(c, 401, "未登录或 Token 已过期")
+			c.Abort()
+			return
+		}
+
+		c.Set(middleware.ContextClaimsKey, claims)
+		c.Set("amis_user_id", claims.UserID)
+		c.Request = c.Request.WithContext(auth.WithClaims(c.Request.Context(), claims))
+		c.Next()
+	}
+}
+
 // goviewLogin 负责处理 GoView 原生登录请求，并同步写入 GoView 会话 Cookie。
 func (h *apiHandler) goviewLogin(c *gin.Context) {
 	var req goviewLoginRequest
@@ -864,6 +968,135 @@ func (h *apiHandler) goviewGetSession(c *gin.Context) {
 	if err != nil {
 		h.clearGoviewSessionCookie(c)
 		goviewFail(c, 401, "当前 GoView 会话已失效，请重新登录")
+		return
+	}
+
+	goviewOK(c, result)
+}
+
+// amisCreateSSOTicket 负责为当前主平台登录用户签发一次性 Amis SSO 票据。
+func (h *apiHandler) amisCreateSSOTicket(c *gin.Context) {
+	claims, ok := auth.ClaimsFromContext(c.Request.Context())
+	if !ok || claims.UserID == 0 {
+		goviewFail(c, 401, "当前主平台登录态无效，无法签发 Amis 单点登录票据")
+		return
+	}
+
+	ticket, err := h.services.Amis.CreateSSOTicket(c.Request.Context(), claims.UserID)
+	if err != nil {
+		goviewFail(c, 400, err.Error())
+		return
+	}
+
+	goviewOK(c, gin.H{
+		"ticket":    ticket,
+		"expiresIn": 120,
+	})
+}
+
+// amisSSOLogin 负责消费主平台签发的 SSO 票据，并建立 Amis 会话。
+func (h *apiHandler) amisSSOLogin(c *gin.Context) {
+	var req amisSSOLoginRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		goviewFail(c, 400, "Amis 单点登录参数非法")
+		return
+	}
+
+	userID, err := h.services.Amis.ConsumeSSOTicket(c.Request.Context(), req.Ticket)
+	if err != nil {
+		goviewFail(c, 401, err.Error())
+		return
+	}
+
+	result, err := h.services.Amis.LoginByUserID(c.Request.Context(), userID)
+	if err != nil {
+		goviewFail(c, 401, err.Error())
+		return
+	}
+
+	h.setAmisSessionCookie(c, result.Token.TokenValue)
+	goviewOK(c, result)
+}
+
+// amisGetSession 负责基于 Amis Cookie 恢复当前登录会话。
+func (h *apiHandler) amisGetSession(c *gin.Context) {
+	tokenString, err := c.Cookie(amisSessionCookieName)
+	if err != nil || strings.TrimSpace(tokenString) == "" {
+		goviewFail(c, 401, "当前不存在有效的 Amis 会话")
+		return
+	}
+
+	result, err := h.services.Amis.BuildSessionResult(c.Request.Context(), tokenString)
+	if err != nil {
+		h.clearAmisSessionCookie(c)
+		goviewFail(c, 401, "当前 Amis 会话已失效，请重新登录")
+		return
+	}
+
+	goviewOK(c, result)
+}
+
+// amisGetProjectPage 负责返回指定应用项目对应的 Amis 页面配置。
+func (h *apiHandler) amisGetProjectPage(c *gin.Context) {
+	var query amisProjectPageQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		goviewFail(c, 400, "查询 Amis 页面参数非法")
+		return
+	}
+
+	result, err := h.services.Amis.GetProjectPage(c.Request.Context(), query.ProjectID)
+	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
+		goviewFail(c, 400, err.Error())
+		return
+	}
+
+	goviewOK(c, result)
+}
+
+// amisSaveProjectPage 负责保存指定应用项目的 Amis 页面配置。
+func (h *apiHandler) amisSaveProjectPage(c *gin.Context) {
+	var req amisProjectPageSaveRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		goviewFail(c, 400, "保存 Amis 页面参数非法")
+		return
+	}
+
+	result, err := h.services.Amis.SaveProjectPage(c.Request.Context(), service.AmisProjectPageSaveInput{
+		ProjectID:  req.ProjectID,
+		SchemaJSON: req.SchemaJSON,
+		UpdatedBy:  h.currentAmisDisplayName(c),
+	})
+	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
+		goviewFail(c, 400, err.Error())
+		return
+	}
+
+	goviewOK(c, result)
+}
+
+// amisResetProjectPage 负责把指定应用项目恢复为默认页面。
+func (h *apiHandler) amisResetProjectPage(c *gin.Context) {
+	var req amisProjectPageResetRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		goviewFail(c, 400, "重置 Amis 页面参数非法")
+		return
+	}
+
+	result, err := h.services.Amis.ResetProjectPage(c.Request.Context(), req.ProjectID, h.currentAmisDisplayName(c))
+	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
+		goviewFail(c, 400, err.Error())
 		return
 	}
 
@@ -1042,6 +1275,21 @@ func currentGoviewUserID(c *gin.Context) uint {
 	return claims.UserID
 }
 
+// currentAmisDisplayName 负责读取当前 Amis 会话用户名称，供保存记录写入审计信息。
+func (h *apiHandler) currentAmisDisplayName(c *gin.Context) string {
+	claims, ok := auth.ClaimsFromContext(c.Request.Context())
+	if !ok || claims.UserID == 0 {
+		return "系统管理员"
+	}
+
+	sessionUser, err := h.services.Auth.GetSessionUser(c.Request.Context(), claims.UserID)
+	if err != nil || strings.TrimSpace(sessionUser.DisplayName) == "" {
+		return claims.Username
+	}
+
+	return sessionUser.DisplayName
+}
+
 // setGoviewSessionCookie 负责写入 GoView 子系统自己的 HttpOnly Cookie。
 func (h *apiHandler) setGoviewSessionCookie(c *gin.Context, token string) {
 	http.SetCookie(c.Writer, &http.Cookie{
@@ -1055,10 +1303,36 @@ func (h *apiHandler) setGoviewSessionCookie(c *gin.Context, token string) {
 	})
 }
 
+// setAmisSessionCookie 负责写入 Amis 子系统自己的 HttpOnly Cookie。
+func (h *apiHandler) setAmisSessionCookie(c *gin.Context, token string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     amisSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(h.services.Auth.AccessTokenTTLSeconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   false,
+	})
+}
+
 // clearGoviewSessionCookie 负责清理失效的 GoView 会话 Cookie。
 func (h *apiHandler) clearGoviewSessionCookie(c *gin.Context) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     goviewSessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   false,
+	})
+}
+
+// clearAmisSessionCookie 负责清理失效的 Amis 会话 Cookie。
+func (h *apiHandler) clearAmisSessionCookie(c *gin.Context) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     amisSessionCookieName,
 		Value:    "",
 		Path:     "/",
 		MaxAge:   -1,
@@ -3246,12 +3520,15 @@ func (h *apiHandler) importProjects(c *gin.Context) {
 		return
 	}
 
-	inputs := make([]service.ProjectInput, 0, len(req.Projects))
+	inputs := make([]service.ProjectImportInput, 0, len(req.Projects))
 	for _, project := range req.Projects {
-		inputs = append(inputs, toProjectInput(project))
+		inputs = append(inputs, service.ProjectImportInput{
+			ProjectInput: toProjectInput(project.projectRequest),
+			LowCodePage:  project.LowCodePage,
+		})
 	}
 
-	result, err := h.services.Projects.ImportProjects(c.Request.Context(), inputs)
+	result, err := h.services.Projects.ImportProjectBundles(c.Request.Context(), inputs)
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -3753,6 +4030,587 @@ func (h *apiHandler) createRelease(c *gin.Context) {
 		"message": "创建应用发布成功",
 		"data":    release,
 	})
+}
+
+// quickPublishProject 负责把低代码项目当前页面一键生成版本、打包与发布记录。
+func (h *apiHandler) quickPublishProject(c *gin.Context) {
+	projectID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "应用项目 ID 非法",
+		})
+		return
+	}
+
+	var req quickPublishRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "一键发布参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	projectPage, err := h.services.Amis.GetProjectPage(c.Request.Context(), uint(projectID))
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	result, err := h.services.Releases.QuickPublish(c.Request.Context(), service.QuickPublishInput{
+		ProjectID:          uint(projectID),
+		Version:            req.Version,
+		Environment:        req.Environment,
+		Summary:            req.Summary,
+		PublishedBy:        req.PublishedBy,
+		FallbackSchemaJSON: projectPage.SchemaJSON,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"message": "低代码项目一键发布成功",
+		"data":    result,
+	})
+}
+
+// serveH5Page 负责返回无需登录访问的低代码 H5 页面。
+func (h *apiHandler) serveH5Page(c *gin.Context) {
+	releaseCode := strings.TrimSpace(c.Param("releaseCode"))
+	page, err := h.services.Releases.GetPublishedH5Page(c.Request.Context(), releaseCode)
+	if err != nil {
+		c.Data(http.StatusNotFound, "text/html; charset=utf-8", []byte("<!doctype html><html><body>发布页面不存在</body></html>"))
+		return
+	}
+
+	tpl := template.Must(template.New("h5").Parse(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}}</title>
+  <link rel="stylesheet" href="/amis-sdk/sdk.css">
+  <link rel="stylesheet" href="/amis-sdk/helper.css">
+  <link rel="stylesheet" href="/amis-sdk/iconfont.css">
+  <style>
+    html, body, #root { min-height: 100%; margin: 0; background: #eef3f8; color: #162033; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+    *, *::before, *::after { box-sizing: border-box; }
+    .h5-shell { max-width: 1180px; margin: 0 auto; padding: 24px; }
+    .smart-dashboard-page .cxd-Page-body,
+    .smart-dashboard-page .a-Page-body { padding: 0; background: transparent; }
+    .smart-dashboard-root { display: block; width: 100%; }
+    .smart-dashboard-root,
+    .smart-dashboard-root-body,
+    .smart-dashboard,
+    .smart-dashboard-body { min-width: 0; width: 100%; }
+    .smart-dashboard-root > .cxd-Container-body,
+    .smart-dashboard-root > .a-Container-body,
+    .smart-dashboard > .cxd-Container-body,
+    .smart-dashboard > .a-Container-body {
+      display: block;
+      min-width: 0;
+      width: 100%;
+    }
+    .smart-dashboard { width: 100%; color: #162033; }
+    .smart-dashboard__hero {
+      display: flex;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 20px;
+      padding: 28px;
+      border: 1px solid #d8e2ee;
+      border-radius: 8px;
+      background: linear-gradient(135deg, #ffffff 0%, #f3f8fc 58%, #eaf5f1 100%);
+      box-shadow: 0 16px 40px rgba(21, 45, 76, 0.08);
+    }
+    .smart-dashboard__eyebrow {
+      display: inline-flex;
+      align-items: center;
+      margin-bottom: 8px;
+      color: #2d6f88;
+      font-size: 12px;
+      font-weight: 700;
+      line-height: 1.4;
+    }
+    .smart-dashboard__hero h1 {
+      margin: 0;
+      color: #101828;
+      font-size: 32px;
+      font-weight: 750;
+      line-height: 1.18;
+      letter-spacing: 0;
+    }
+    .smart-dashboard__hero p {
+      margin: 10px 0 0;
+      color: #667085;
+      font-size: 14px;
+      line-height: 1.7;
+    }
+    .smart-dashboard__hero-status {
+      min-width: 190px;
+      padding: 18px;
+      border: 1px solid #d7eadf;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.78);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 6px;
+      color: #14532d;
+    }
+    .smart-dashboard__hero-status strong { font-size: 20px; line-height: 1.2; }
+    .smart-dashboard__hero-status small { color: #667085; font-size: 12px; }
+    .smart-dashboard__status-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: #12b76a;
+      box-shadow: 0 0 0 5px rgba(18, 183, 106, 0.14);
+    }
+    .smart-dashboard__metrics,
+    .smart-dashboard__main,
+    .smart-dashboard__secondary {
+      gap: 16px;
+      margin-top: 16px;
+      min-width: 0;
+      width: 100%;
+    }
+    .smart-dashboard__metrics-body,
+    .smart-dashboard__main-body,
+    .smart-dashboard__secondary-body,
+    .smart-dashboard__metrics > .cxd-Container-body,
+    .smart-dashboard__metrics > .a-Container-body,
+    .smart-dashboard__main > .cxd-Container-body,
+    .smart-dashboard__main > .a-Container-body,
+    .smart-dashboard__secondary > .cxd-Container-body,
+    .smart-dashboard__secondary > .a-Container-body {
+      display: grid;
+      gap: 16px;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      min-width: 0;
+      width: 100%;
+    }
+    .smart-dashboard__metrics-body > *,
+    .smart-dashboard__main-body > *,
+    .smart-dashboard__secondary-body > *,
+    .smart-dashboard__metrics > .cxd-Container-body > *,
+    .smart-dashboard__metrics > .a-Container-body > *,
+    .smart-dashboard__main > .cxd-Container-body > *,
+    .smart-dashboard__main > .a-Container-body > *,
+    .smart-dashboard__secondary > .cxd-Container-body > *,
+    .smart-dashboard__secondary > .a-Container-body > * {
+      min-width: 0;
+      margin: 0 !important;
+      width: 100%;
+    }
+    .smart-dashboard__metrics-body > *,
+    .smart-dashboard__metrics > .cxd-Container-body > *,
+    .smart-dashboard__metrics > .a-Container-body > * { grid-column: span 3; }
+    .smart-dashboard__main-body > *,
+    .smart-dashboard__main > .cxd-Container-body > *,
+    .smart-dashboard__main > .a-Container-body > *,
+    .smart-dashboard__secondary-body > *,
+    .smart-dashboard__secondary > .cxd-Container-body > *,
+    .smart-dashboard__secondary > .a-Container-body > * { grid-column: span 6; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-3),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-3) { grid-column: span 3; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-4),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-4) { grid-column: span 4; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-5),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-5) { grid-column: span 5; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-6),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-6) { grid-column: span 6; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-7),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-7) { grid-column: span 7; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-8),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-8) { grid-column: span 8; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-9),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-9) { grid-column: span 9; }
+    .smart-dashboard__metrics-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__main-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__secondary-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__metrics > .cxd-Container-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__metrics > .a-Container-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__main > .cxd-Container-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__main > .a-Container-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__secondary > .cxd-Container-body > :has(.smart-dashboard-span-12),
+    .smart-dashboard__secondary > .a-Container-body > :has(.smart-dashboard-span-12) { grid-column: span 12; }
+    .smart-dashboard-card,
+    .smart-dashboard-panel {
+      min-width: 0;
+      border: 1px solid #dfe7f1;
+      border-radius: 8px;
+      background: #fff;
+      box-shadow: 0 10px 28px rgba(21, 45, 76, 0.06);
+    }
+    .smart-dashboard-card { padding: 18px; }
+    .smart-dashboard-panel { padding: 22px; }
+    .smart-dashboard-card__label,
+    .smart-dashboard-card__desc,
+    .smart-dashboard-card__binding,
+    .smart-dashboard-card__status,
+    .smart-dashboard-room span,
+    .smart-dashboard-room em,
+    .smart-dashboard-alert-list em,
+    .smart-dashboard-scene-list span {
+      overflow-wrap: anywhere;
+      word-break: normal;
+    }
+    .smart-dashboard-card__label {
+      display: block;
+      color: #667085;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .smart-dashboard-card__value {
+      margin-top: 10px;
+      color: #101828;
+      font-size: 34px;
+      font-weight: 760;
+      line-height: 1.1;
+    }
+    .smart-dashboard-card__value span {
+      margin-left: 4px;
+      color: #667085;
+      font-size: 14px;
+      font-weight: 600;
+    }
+    .smart-dashboard-card__desc,
+    .smart-dashboard-card__binding {
+      margin: 10px 0 0;
+      color: #667085;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .smart-dashboard-card__binding { color: #1f6feb; }
+    .smart-dashboard-card__top,
+    .smart-dashboard-panel__header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .smart-dashboard-card__title,
+    .smart-dashboard-panel h2 {
+      margin: 0;
+      color: #101828;
+      font-weight: 720;
+      letter-spacing: 0;
+    }
+    .smart-dashboard-card__title { margin-top: 14px; font-size: 18px; }
+    .smart-dashboard-panel h2 { font-size: 20px; line-height: 1.35; }
+    .smart-dashboard-chip {
+      display: inline-flex;
+      align-items: center;
+      max-width: 100%;
+      padding: 4px 8px;
+      border: 1px solid #c9ddf2;
+      border-radius: 999px;
+      background: #f2f8ff;
+      color: #1f5f8b;
+      font-size: 12px;
+      line-height: 1.4;
+      white-space: normal;
+    }
+    .smart-dashboard-positive { color: #079455; }
+    .smart-dashboard-warning { color: #b54708; }
+    .smart-dashboard-trend { display: grid; gap: 14px; margin-top: 18px; }
+    .smart-dashboard-trend__row {
+      display: grid;
+      grid-template-columns: 52px minmax(0, 1fr) 48px;
+      align-items: center;
+      gap: 12px;
+      color: #667085;
+      font-size: 13px;
+    }
+    .smart-dashboard-trend__row b {
+      display: block;
+      height: 10px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #2f80ed, #12b76a);
+    }
+    .smart-dashboard-trend__row em { color: #344054; font-style: normal; text-align: right; }
+    .smart-dashboard-mini-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 20px;
+    }
+    .smart-dashboard-mini-grid div {
+      padding: 12px;
+      border-radius: 8px;
+      background: #f7f9fc;
+    }
+    .smart-dashboard-mini-grid span,
+    .smart-dashboard-mini-grid small { display: block; color: #667085; font-size: 12px; }
+    .smart-dashboard-mini-grid strong { display: block; margin: 4px 0; color: #101828; font-size: 22px; }
+    .smart-dashboard-room-list,
+    .smart-dashboard-alert-list,
+    .smart-dashboard-scene-list { display: grid; gap: 10px; margin-top: 18px; }
+    .smart-dashboard-room,
+    .smart-dashboard-alert-list div,
+    .smart-dashboard-scene-list div {
+      display: grid;
+      gap: 4px;
+      padding: 13px 14px;
+      border-radius: 8px;
+      background: #f7f9fc;
+    }
+    .smart-dashboard-room {
+      grid-template-columns: 64px minmax(0, 1fr) auto;
+      align-items: center;
+    }
+    .smart-dashboard-room strong,
+    .smart-dashboard-alert-list strong,
+    .smart-dashboard-scene-list strong { color: #101828; font-size: 14px; }
+    .smart-dashboard-room span,
+    .smart-dashboard-alert-list em,
+    .smart-dashboard-scene-list span { color: #667085; font-size: 13px; font-style: normal; }
+    .smart-dashboard-room em {
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #ecfdf3;
+      color: #067647;
+      font-size: 12px;
+      font-style: normal;
+    }
+    .smart-dashboard-alert-list div { grid-template-columns: 10px minmax(82px, auto) minmax(0, 1fr); align-items: center; }
+    .smart-dashboard-alert-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #f79009;
+    }
+    .smart-dashboard-alert-dot--high { background: #d92d20; }
+    .smart-dashboard-alert-dot--muted { background: #98a2b3; }
+    @media (max-width: 900px) {
+      .h5-shell { padding: 16px; }
+      .smart-dashboard__metrics-body,
+      .smart-dashboard__metrics > .cxd-Container-body,
+      .smart-dashboard__metrics > .a-Container-body { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .smart-dashboard__main,
+      .smart-dashboard__secondary { grid-template-columns: 1fr; }
+      .smart-dashboard__main-body,
+      .smart-dashboard__secondary-body,
+      .smart-dashboard__main > .cxd-Container-body,
+      .smart-dashboard__main > .a-Container-body,
+      .smart-dashboard__secondary > .cxd-Container-body,
+      .smart-dashboard__secondary > .a-Container-body { grid-template-columns: 1fr; }
+      .smart-dashboard__main-body > *,
+      .smart-dashboard__secondary-body > *,
+      .smart-dashboard__main > .cxd-Container-body > *,
+      .smart-dashboard__main > .a-Container-body > *,
+      .smart-dashboard__secondary > .cxd-Container-body > *,
+      .smart-dashboard__secondary > .a-Container-body > * { grid-column: span 1 !important; }
+    }
+    @media (max-width: 640px) {
+      .h5-shell { padding: 12px; }
+      .smart-dashboard__hero {
+        flex-direction: column;
+        padding: 20px;
+      }
+      .smart-dashboard__hero h1 { font-size: 24px; }
+      .smart-dashboard__hero-status { min-width: 0; }
+      .smart-dashboard__metrics-body,
+      .smart-dashboard__metrics > .cxd-Container-body,
+      .smart-dashboard__metrics > .a-Container-body { grid-template-columns: 1fr; }
+      .smart-dashboard__metrics-body > *,
+      .smart-dashboard__metrics > .cxd-Container-body > *,
+      .smart-dashboard__metrics > .a-Container-body > * { grid-column: span 1 !important; }
+      .smart-dashboard-panel,
+      .smart-dashboard-card { padding: 16px; }
+      .smart-dashboard-panel__header,
+      .smart-dashboard-card__top { flex-direction: column; align-items: flex-start; }
+      .smart-dashboard-card__value { font-size: 30px; }
+      .smart-dashboard-mini-grid { grid-template-columns: 1fr; }
+      .smart-dashboard-room { grid-template-columns: 1fr; }
+      .smart-dashboard-alert-list div { grid-template-columns: 10px minmax(0, 1fr); }
+      .smart-dashboard-alert-list em { grid-column: 2; }
+    }
+  </style>
+</head>
+<body>
+  <div id="root" class="h5-shell"></div>
+  <script src="/amis-sdk/sdk.js"></script>
+  <script>
+    (function () {
+      var schema = {{.Schema}};
+      var amisEmbed = window.amisRequire && window.amisRequire('amis/embed');
+      if (!amisEmbed) {
+        document.getElementById('root').innerHTML = 'Amis SDK 加载失败';
+        return;
+      }
+      amisEmbed.embed('#root', schema, { project: {{.Project}} }, {
+        fetcher: function (request) {
+          var url = request.url || '';
+          var method = (request.method || 'get').toUpperCase();
+          if (method !== 'GET') {
+            return Promise.reject(new Error('公开 H5 仅允许读取数据'));
+          }
+          return fetch('/api/v1/h5/proxy?url=' + encodeURIComponent(url), {
+            method: 'GET',
+            credentials: 'include'
+          }).then(function (response) {
+            if (!response.ok) {
+              throw new Error('公开数据请求失败：' + response.status);
+            }
+            return response.json();
+          });
+        }
+      });
+    })();
+  </script>
+</body>
+</html>`))
+
+	projectJSON := fmt.Sprintf(`{"id":%d,"name":%q,"project_code":%q}`, page.Project.ID, page.Project.Name, page.Project.ProjectCode)
+	data := gin.H{
+		"Title":   page.Project.Name,
+		"Schema":  template.JS(page.SchemaJSON),
+		"Project": template.JS(projectJSON),
+	}
+
+	c.Header("Cache-Control", "no-store")
+	c.Header("Content-Type", "text/html; charset=utf-8")
+	if err := tpl.Execute(c.Writer, data); err != nil {
+		c.String(http.StatusInternalServerError, "渲染 H5 页面失败")
+	}
+}
+
+// proxyH5ReadOnlyData 负责给公开 H5 页面提供只读白名单数据代理。
+func (h *apiHandler) proxyH5ReadOnlyData(c *gin.Context) {
+	if c.Request.Method != http.MethodGet {
+		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": "公开 H5 仅允许 GET 只读请求"})
+		return
+	}
+
+	rawURL := strings.TrimSpace(c.Query("url"))
+	if rawURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "公开 H5 数据地址不能为空"})
+		return
+	}
+
+	parsedURL, err := url.Parse(rawURL)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "公开 H5 数据地址非法"})
+		return
+	}
+
+	path := parsedURL.Path
+	values := parsedURL.Query()
+	switch path {
+	case "/api/v1/devices", "/devices":
+		devices, err := h.services.Devices.ListDevices(c.Request.Context(), service.DeviceListQuery{
+			Page:     parseQueryInt(values.Get("page")),
+			PageSize: parseQueryInt(values.Get("pageSize")),
+			Keyword:  values.Get("keyword"),
+			Status:   values.Get("status"),
+			Category: values.Get("category"),
+		})
+		if err != nil {
+			writeServiceError(c, err, http.StatusBadRequest)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "查询公开设备列表成功", "data": devices})
+	case "/api/v1/data/analytics", "/data/analytics":
+		result, err := h.services.Data.GetAnalytics(c.Request.Context(), buildDataQueryParamsFromValues(values))
+		if err != nil {
+			writeServiceError(c, err, http.StatusBadRequest)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "查询公开统计分析成功", "data": result})
+	case "/api/v1/data/visualization", "/data/visualization":
+		catalog, err := h.services.Data.GetVisualizationCatalog(c.Request.Context())
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "查询公开图表目录成功", "data": catalog})
+	case "/api/v1/data/query", "/data/query":
+		result, err := h.services.Data.QueryTelemetry(c.Request.Context(), buildDataQueryParamsFromValues(values))
+		if err != nil {
+			writeServiceError(c, err, http.StatusBadRequest)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"message": "查询公开数据成功", "data": result})
+	default:
+		c.JSON(http.StatusForbidden, gin.H{"message": "公开 H5 仅允许访问只读白名单接口"})
+	}
+}
+
+func parseQueryInt(value string) int {
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return 0
+	}
+
+	return parsed
+}
+
+func buildDataQueryParamsFromValues(values url.Values) service.DataQueryParams {
+	return service.DataQueryParams{
+		Page:       parseQueryInt(values.Get("page")),
+		PageSize:   parseQueryInt(values.Get("pageSize")),
+		DeviceID:   uint(parseQueryInt(values.Get("deviceId"))),
+		SourceType: values.Get("sourceType"),
+		MetricType: values.Get("metricType"),
+		Keyword:    values.Get("keyword"),
+		StartAt:    values.Get("startAt"),
+		EndAt:      values.Get("endAt"),
+	}
 }
 
 func (h *apiHandler) listAuditLogs(c *gin.Context) {

@@ -48,13 +48,13 @@ import { ComponentLibraryPage } from "../pages/ide/component-library-page";
 import { CodeEditorPage } from "../pages/ide/code-editor-page";
 import { LowCodeEditorPage } from "../pages/ide/low-code-editor-page";
 import { PreviewPage } from "../pages/ide/preview-page";
+import { PublishPage } from "../pages/ide/publish-page";
 import { ProjectWizardPage } from "../pages/ide/project-wizard-page";
 import { SmartHomeComponentsPage } from "../pages/ide/smart-home-components-page";
 import { TemplateDetailPage } from "../pages/ide/template-detail-page";
 import { TemplateImportPage } from "../pages/ide/template-import-page";
 import { TemplateLibraryPage } from "../pages/ide/template-library-page";
 import { TemplateScaffoldPage } from "../pages/ide/template-scaffold-page";
-import { VisualDesignerPage } from "../pages/ide/visual-designer-page";
 import { LoginPage } from "../pages/login-page";
 import { ScreenDashboardListPage } from "../pages/screen/screen-dashboard-list-page";
 import { ContractPlaceholderPage } from "../pages/shared/contract-placeholder-page";
@@ -106,9 +106,10 @@ const implementedRouteMap = new Map([
   ["/ide/code-editor", <CodeEditorPage />],
   ["/ide/components", <ComponentLibraryPage />],
   ["/ide/components/smart-home", <SmartHomeComponentsPage />],
-  ["/ide/designer", <VisualDesignerPage />],
+  ["/ide/designer", <Navigate to="/ide/editor" replace />],
   ["/ide/editor", <LowCodeEditorPage />],
   ["/ide/preview", <PreviewPage />],
+  ["/ide/publish", <PublishPage />],
   ["/ide/scaffold", <TemplateScaffoldPage />],
   ["/screen/dashboard", <ScreenDashboardListPage />],
 ]);
@@ -341,7 +342,7 @@ const router = createBrowserRouter([
           },
           {
             path: "/ide/designer",
-            element: <VisualDesignerPage />,
+            element: <Navigate to="/ide/editor" replace />,
           },
           {
             path: "/ide/editor",
@@ -350,6 +351,14 @@ const router = createBrowserRouter([
           {
             path: "/ide/preview",
             element: <PreviewPage />,
+          },
+          {
+            path: "/ide/publish",
+            element: <PublishPage />,
+          },
+          {
+            path: "/ide/publish/:projectId",
+            element: <PublishPage />,
           },
           {
             path: "/ide/scaffold",

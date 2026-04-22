@@ -12,6 +12,7 @@ import {
   LaptopOutlined,
   MonitorOutlined,
   ReadOutlined,
+  RocketOutlined,
   ShareAltOutlined,
   TeamOutlined,
 } from '@ant-design/icons'
@@ -138,9 +139,9 @@ export const appMenuItems: AppMenuItem[] = [
     icon: <LaptopOutlined />,
     routes: [
       {
-        path: '/ide/projects/new',
-        name: '新建项目向导',
-        icon: <AppstoreOutlined />,
+        path: '/ide/components',
+        name: 'UI组件库',
+        icon: <BuildOutlined />,
       },
       {
         path: '/ide/code-editor',
@@ -148,9 +149,9 @@ export const appMenuItems: AppMenuItem[] = [
         icon: <CodeOutlined />,
       },
       {
-        path: '/ide/designer',
-        name: '可视化页面设计工具',
-        icon: <BuildOutlined />,
+        path: '/ide/projects/new',
+        name: '新建项目向导',
+        icon: <AppstoreOutlined />,
       },
       {
         path: '/ide/editor',
@@ -158,19 +159,19 @@ export const appMenuItems: AppMenuItem[] = [
         icon: <LaptopOutlined />,
       },
       {
-        path: '/ide/components',
-        name: 'UI组件库',
-        icon: <BuildOutlined />,
+        path: '/ide/preview',
+        name: '实时预览面板',
+        icon: <EyeOutlined />,
+      },
+      {
+        path: '/ide/publish',
+        name: '发布与分享',
+        icon: <RocketOutlined />,
       },
       {
         path: '/ide/components/smart-home',
         name: '智能家居专用组件区',
         icon: <DeploymentUnitOutlined />,
-      },
-      {
-        path: '/ide/preview',
-        name: '实时预览面板',
-        icon: <EyeOutlined />,
       },
     ],
   },

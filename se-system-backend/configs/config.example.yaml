@@ -1,6 +1,7 @@
 app:
   name: smart-home-system
   env: dev
+  public_base_url: http://localhost:8080
 
 http:
   host: 0.0.0.0

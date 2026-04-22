@@ -4,6 +4,8 @@ import type {
   AppReleaseItem,
   AppReleaseListParams,
   AppReleasePayload,
+  QuickPublishPayload,
+  QuickPublishResult,
   PaginatedList,
 } from "../types/api";
 
@@ -16,5 +18,11 @@ export function listReleases(params: AppReleaseListParams) {
 export function createRelease(payload: AppReleasePayload) {
   return request
     .post<ApiResponse<AppReleaseItem>>("/releases", payload)
+    .then((response) => response.data.data);
+}
+
+export function quickPublishProject(projectId: number, payload: QuickPublishPayload) {
+  return request
+    .post<ApiResponse<QuickPublishResult>>(`/apps/projects/${projectId}/quick-publish`, payload)
     .then((response) => response.data.data);
 }

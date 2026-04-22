@@ -305,7 +305,7 @@ export function AdminHomePage() {
     },
     {
       title: "低代码编辑器",
-      description: "进入 Puck 低代码工作台，拖拽组件、配置属性并进行实时预览。",
+      description: "进入 Amis 低代码子系统，拖拽组件、配置属性并进行实时预览。",
       meta: `已接入智能家居组件 ${32} 种`,
       actionText: "进入低代码编辑",
       path: "/ide/editor",

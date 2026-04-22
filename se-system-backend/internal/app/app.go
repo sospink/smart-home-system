@@ -107,11 +107,12 @@ func New() (*Application, error) {
 	baasSchedulerService := service.NewBaaSSchedulerService(gormDB)
 	baasDeployService := service.NewBaaSDeployService(*cfg)
 	dataService := service.NewDataService(gormDB, redisClient)
-	projectService := service.NewProjectService(gormDB, redisClient)
+	amisService := service.NewAmisService(gormDB, redisClient, jwtManager, authService)
+	projectService := service.NewProjectService(gormDB, redisClient, amisService)
 	templateService := service.NewTemplateService(projectService)
 	projectVersionService := service.NewProjectVersionService(gormDB)
 	appPackageService := service.NewAppPackageService(gormDB)
-	appReleaseService := service.NewAppReleaseService(gormDB)
+	appReleaseService := service.NewAppReleaseService(gormDB, cfg.App.PublicBaseURL)
 	auditService := service.NewAuditService(gormDB)
 	apiPlatformService := service.NewAPIPlatformService(
 		*cfg,
@@ -166,6 +167,7 @@ func New() (*Application, error) {
 			BaaSScheduler:   baasSchedulerService,
 			BaaSDeploy:      baasDeployService,
 			Data:            dataService,
+			Amis:            amisService,
 			Projects:        projectService,
 			Templates:       templateService,
 			ProjectVersions: projectVersionService,

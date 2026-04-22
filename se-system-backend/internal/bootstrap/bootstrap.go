@@ -144,6 +144,7 @@ func migrate(db *gorm.DB) error {
 		&model.TelemetryPoint{},
 		&model.Tenant{},
 		&model.AppProject{},
+		&model.AppProjectLowcodePage{},
 		&model.AppProjectVersion{},
 		&model.AppPackage{},
 		&model.AppRelease{},
@@ -1487,6 +1488,7 @@ func seedPolicies(enforcer *casbin.Enforcer) error {
 		{"admin", "/api/v1/packages/:code/download", "GET"},
 		{"admin", "/api/v1/releases", "GET"},
 		{"admin", "/api/v1/releases", "POST"},
+		{"admin", "/api/v1/apps/projects/:id/quick-publish", "POST"},
 		{"admin", "/api/v1/device-access/policies", "GET"},
 		{"admin", "/api/v1/device-access/policies", "POST"},
 		{"admin", "/api/v1/device-access/policies/:id", "PUT"},
@@ -1549,6 +1551,7 @@ func seedPolicies(enforcer *casbin.Enforcer) error {
 		{"developer", "/api/v1/packages/:code/download", "GET"},
 		{"developer", "/api/v1/releases", "GET"},
 		{"developer", "/api/v1/releases", "POST"},
+		{"developer", "/api/v1/apps/projects/:id/quick-publish", "POST"},
 		{"developer", "/api/v1/device-access/policies", "GET"},
 		{"developer", "/api/v1/ws/device-status", "GET"},
 	}

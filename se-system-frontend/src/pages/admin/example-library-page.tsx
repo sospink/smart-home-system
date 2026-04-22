@@ -143,7 +143,7 @@ const exampleItems: ExampleItem[] = [
     key: 'template-import',
     title: '模板导入',
     category: '应用模板',
-    description: '一键导入模板到低代码工作台。',
+    description: '一键导入模板到低代码编辑器。',
     scenarios: ['模板导入', '场景联动配置'],
     code: {
       JavaScript:

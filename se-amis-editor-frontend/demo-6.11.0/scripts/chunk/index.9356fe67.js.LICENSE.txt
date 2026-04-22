@@ -1,0 +1,7 @@
+/*!
+ * se-amis-editor-frontend v1.0.0
+ * author: fex
+ * build tool: AKFun
+ * build time: Tue Apr 21 2026 18:55:56 GMT+0800 (China Standard Time)
+ * build tool info: https://github.com/wibetter/akfun
+ */

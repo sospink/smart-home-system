@@ -1,5 +1,4 @@
 import {
-  AppstoreAddOutlined,
   EyeOutlined,
   RightOutlined,
   SearchOutlined,
@@ -46,7 +45,6 @@ import {
   Timeline,
   TreeSelect,
   Typography,
-  message,
 } from 'antd'
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -54,8 +52,7 @@ import { useNavigate } from 'react-router-dom'
 import {
   paletteItems,
   type EditorComponentType,
-} from '../../features/ide/workspace-schema'
-import { useEditorWorkspaceStore } from '../../stores/editor-workspace-store'
+} from '../../features/ide/component-palette'
 
 type UIShowcaseCategory = '基础交互' | '表单录入' | '数据展示' | '反馈提示' | '导航布局'
 
@@ -595,7 +592,6 @@ export function ComponentLibraryPage() {
   const [category, setCategory] = useState<UIShowcaseCategory | ''>('')
   const [activeKey, setActiveKey] = useState(uiShowcaseItems[0]?.key ?? 'button')
   const [detailVisible, setDetailVisible] = useState(false)
-  const addBlock = useEditorWorkspaceStore((state) => state.addBlock)
 
   const categories = useMemo(
     () => Array.from(new Set(uiShowcaseItems.map((item) => item.category))),
@@ -631,11 +627,6 @@ export function ComponentLibraryPage() {
     [],
   )
 
-  const handleAddToWorkspace = (type: EditorComponentType) => {
-    const block = addBlock(type)
-    message.success(`组件“${block.name}”已加入当前工作台`)
-  }
-
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <div className="table-summary">
@@ -647,7 +638,7 @@ export function ComponentLibraryPage() {
             title: '低代码资产',
             value: paletteItems.length,
             suffix: '种',
-            description: `工作台可用分类 ${paletteCategoryCount} 类`,
+            description: `低代码物料分类 ${paletteCategoryCount} 类`,
           }}
         />
       </div>
@@ -655,8 +646,8 @@ export function ComponentLibraryPage() {
       <Alert
         showIcon
         type="info"
-        message="组件库支持关键字检索、分类筛选、Card 网格浏览与工作台联动"
-        description="页面内已按 Card 形式集中展示常用 UI 组件，可直接查看按钮、输入框、开关、滑块、图表等示例，并选择对应低代码资产加入当前工作台。"
+        message="组件库支持关键字检索、分类筛选、Card 网格浏览与低代码配置跳转"
+        description="页面内已按 Card 形式集中展示常用 UI 组件，可直接查看按钮、输入框、开关、滑块、图表等示例，并跳转到低代码编辑器继续配置。"
       />
 
       <ProCard title="组件筛选" extra={<Tag color="processing">产品库浏览模式</Tag>}>
@@ -710,13 +701,13 @@ export function ComponentLibraryPage() {
                       查看示例
                     </Button>,
                     <Button
-                      key="add"
+                      key="open"
                       type="link"
                       size="small"
-                      icon={<AppstoreAddOutlined />}
-                      onClick={() => handleAddToWorkspace(item.relatedBlockType)}
+                      icon={<RightOutlined />}
+                      onClick={() => navigate('/ide/editor')}
                     >
-                      加入工作台
+                      打开低代码编辑器
                     </Button>,
                   ]}
                 >
@@ -758,7 +749,7 @@ export function ComponentLibraryPage() {
               <Tag color="blue">{selectedItem.name}</Tag>
               <Tag color="processing">{selectedItem.category}</Tag>
               <Tag color="gold">
-                关联工作台组件：{paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.name ?? selectedItem.relatedBlockType}
+                关联低代码组件：{paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.name ?? selectedItem.relatedBlockType}
               </Tag>
             </Space>
             <Typography.Text type="secondary">{selectedItem.summary}</Typography.Text>
@@ -774,15 +765,8 @@ export function ComponentLibraryPage() {
               </Typography.Text>
             </Space>
             <Space wrap>
-              <Button
-                type="primary"
-                icon={<AppstoreAddOutlined />}
-                onClick={() => handleAddToWorkspace(selectedItem.relatedBlockType)}
-              >
-                加入当前工作台
-              </Button>
-              <Button icon={<RightOutlined />} onClick={() => navigate('/ide/designer')}>
-                前往布局设计器
+              <Button type="primary" icon={<RightOutlined />} onClick={() => navigate('/ide/editor')}>
+                打开低代码编辑器
               </Button>
               <Button icon={<EyeOutlined />} onClick={() => navigate('/ide/preview')}>
                 打开实时预览页

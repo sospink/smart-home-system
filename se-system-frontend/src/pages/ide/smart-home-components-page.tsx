@@ -2,7 +2,6 @@ import {
   CameraOutlined,
   ControlOutlined,
   LockOutlined,
-  PlusOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons'
 import {
@@ -12,7 +11,7 @@ import {
   QueryFilter,
   StatisticCard,
 } from '@ant-design/pro-components'
-import { Button, List, Space, Tag, Typography, message } from 'antd'
+import { Button, List, Space, Tag, Typography } from 'antd'
 import type { ReactNode } from 'react'
 import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -21,8 +20,7 @@ import {
   paletteItems,
   type EditorComponentType,
   type PaletteItem,
-} from '../../features/ide/workspace-schema'
-import { useEditorWorkspaceStore } from '../../stores/editor-workspace-store'
+} from '../../features/ide/component-palette'
 
 interface SmartHomePreviewMeta {
   scene: string
@@ -81,37 +79,37 @@ const previewMetaMap: Record<EditorComponentType, SmartHomePreviewMeta> = {
     scene: '智能照明',
     capability: ['开关', '亮度', '色温'],
     icon: <ThunderboltOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
   'climate-control': {
     scene: '环境调节',
     capability: ['模式', '温度', '风速'],
     icon: <ControlOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
   'curtain-control': {
     scene: '窗帘联动',
     capability: ['开合度', '预设位', '日照联动'],
     icon: <ControlOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
   'sensor-status': {
     scene: '环境监测',
     capability: ['温湿度', '烟雾', '人体感应'],
     icon: <ControlOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
   'door-lock': {
     scene: '安防监控',
     capability: ['锁状态', '远程开锁', '电量'],
     icon: <LockOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
   'camera-feed': {
     scene: '安防监控',
     capability: ['直播流', '事件回放', '快照'],
     icon: <CameraOutlined />,
-    status: '已注册到 Puck',
+    status: '已接入 Amis',
   },
 }
 
@@ -119,11 +117,9 @@ function resolvePreviewMeta(item: PaletteItem): SmartHomePreviewMeta {
   return previewMetaMap[item.type]
 }
 
-// 合同第27条：需提供灯光、空调、窗帘、传感器等智能家居专用组件，并可进入低代码工作台继续配置。
+// 合同第27条：需提供灯光、空调、窗帘、传感器等智能家居专用组件，并可进入低代码编辑器继续配置。
 export function SmartHomeComponentsPage() {
   const navigate = useNavigate()
-  const addBlock = useEditorWorkspaceStore((state) => state.addBlock)
-  const selectBlock = useEditorWorkspaceStore((state) => state.selectBlock)
   const [filters, setFilters] = useState<SmartHomeFilters>({})
 
   const filteredItems = useMemo(() => {
@@ -145,7 +141,7 @@ export function SmartHomeComponentsPage() {
       <div className="table-summary">
         <StatisticCard statistic={{ title: '专用组件数', value: smartHomeItems.length, suffix: '种' }} />
         <StatisticCard statistic={{ title: '当前可见', value: filteredItems.length, suffix: '种' }} />
-        <StatisticCard statistic={{ title: 'Puck 注册状态', value: '已接入', description: '组件可直接加入低代码画布' }} />
+        <StatisticCard statistic={{ title: 'Amis 接入状态', value: '已接入', description: '组件已同步进入低代码子系统物料区' }} />
         <StatisticCard statistic={{ title: '组件覆盖', value: '6类', description: '灯光 / 空调 / 窗帘 / 传感器 / 门锁 / 摄像头' }} />
       </div>
 
@@ -207,18 +203,10 @@ export function SmartHomeComponentsPage() {
                   </Space>
                   <Typography.Text code>{item.defaultApiBinding}</Typography.Text>
                   <Space size={10} wrap>
-                    <Button
-                      type="primary"
-                      icon={<PlusOutlined />}
-                      onClick={() => {
-                        const block = addBlock(item.type)
-                        selectBlock(block.id)
-                        message.success(`已将“${item.name}”加入当前工作台`)
-                      }}
-                    >
-                      加入当前工作台
+                    <Button type="primary" onClick={() => navigate('/ide/editor')}>
+                      前往 Amis 编辑器
                     </Button>
-                    <Button onClick={() => navigate('/ide/editor')}>前往 Puck 编辑器</Button>
+                    <Button onClick={() => navigate('/ide/preview')}>打开实时预览</Button>
                   </Space>
                 </Space>
               </ProCard>

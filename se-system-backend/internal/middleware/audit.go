@@ -237,6 +237,8 @@ func resolveAuditAction(method string, path string) (string, string) {
 		return "查看应用发布列表", "应用发布"
 	case path == "/api/v1/releases" && method == "POST":
 		return "创建应用发布", "应用发布"
+	case path == "/api/v1/apps/projects/:id/quick-publish" && method == "POST":
+		return "低代码项目一键发布", "发布与分享"
 	case path == "/api/v1/audit/logs" && method == "GET":
 		return "查看审计日志", "审计日志"
 	case path == "/api/v1/ws/device-status" && method == "GET":

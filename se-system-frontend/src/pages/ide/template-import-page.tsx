@@ -193,7 +193,7 @@ export function TemplateImportPage() {
               <Button type="primary" onClick={() => navigate("/admin/apps/projects")}>
                 打开应用项目管理
               </Button>
-              <Button onClick={() => navigate("/ide/editor")}>前往低代码编辑器</Button>
+              <Button onClick={() => navigate(`/ide/editor?projectId=${importMutation.data.project.id}`)}>前往低代码编辑器</Button>
             </Space>
           </Space>
         </ProCard>

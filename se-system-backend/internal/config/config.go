@@ -47,8 +47,9 @@ type MinIOConfig struct {
 
 // AppConfig 描述应用基础信息。
 type AppConfig struct {
-	Name string `mapstructure:"name"`
-	Env  string `mapstructure:"env"`
+	Name          string `mapstructure:"name"`
+	Env           string `mapstructure:"env"`
+	PublicBaseURL string `mapstructure:"public_base_url"`
 }
 
 // HTTPConfig 描述 HTTP 服务监听与超时配置。
@@ -153,6 +154,7 @@ func setDefaults(v *viper.Viper) {
 	// 应用基础默认值。
 	v.SetDefault("app.name", "smart-home-system")
 	v.SetDefault("app.env", "dev")
+	v.SetDefault("app.public_base_url", "http://localhost:8080")
 
 	// HTTP 服务默认值。
 	v.SetDefault("http.host", "0.0.0.0")
