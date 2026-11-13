@@ -6,16 +6,22 @@ import {
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Space, Tag, Typography, message } from "antd";
-import { useMemo, useState } from "react";
+import { Alert, Button, Empty, Space, Tag, Typography, message } from "antd";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { hasPermission } from "../../lib/permissions";
+import { getRequestErrorDescription } from "../../lib/request";
 import { createTenant, listTenants, switchTenant, updateTenant } from "../../services/tenants";
+import { useActiveProjectStore } from "../../stores/active-project-store";
 import { useAuthStore } from "../../stores/auth-store";
 import type { TenantItem, TenantPayload } from "../../types/api";
 
@@ -49,6 +55,12 @@ export function TenantManagementPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
   const updateUser = useAuthStore((state) => state.updateUser);
+  const setActiveProjectId = useActiveProjectStore((state) => state.setActiveProjectId);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
   const [filters, setFilters] = useState<TenantFilters>({
     keyword: "",
     status: "",
@@ -78,7 +90,8 @@ export function TenantManagementPage() {
       setCreateVisible(false);
       void queryClient.invalidateQueries({ queryKey: ["tenants"] });
     },
-    onError: () => message.error("创建工作空间失败，请检查租户编码是否重复"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "创建工作空间失败，请检查租户编码是否重复")),
   });
 
   const updateMutation = useMutation({
@@ -94,19 +107,17 @@ export function TenantManagementPage() {
       setEditingTenant(null);
       void queryClient.invalidateQueries({ queryKey: ["tenants"] });
     },
-    onError: () => message.error("保存工作空间失败"),
+    onError: (error) => message.error(getRequestErrorDescription(error, "保存工作空间失败")),
   });
 
   const switchMutation = useMutation({
     mutationFn: (tenantId: number) => switchTenant(tenantId),
-    onSuccess: (payload) => {
-      message.success("切换当前工作空间成功");
+    onSuccess: async (payload) => {
+      await queryClient.cancelQueries();
+      queryClient.clear();
+      setActiveProjectId(null);
       updateUser(payload.user);
-      void queryClient.invalidateQueries({ queryKey: ["tenants"] });
-      void queryClient.invalidateQueries({ queryKey: ["roles"] });
-      void queryClient.invalidateQueries({ queryKey: ["users"] });
-      void queryClient.invalidateQueries({ queryKey: ["device-access-policies"] });
-      void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      message.success("切换当前工作空间成功");
     },
     onError: () => message.error("切换当前工作空间失败"),
   });
@@ -115,15 +126,64 @@ export function TenantManagementPage() {
   const activeCount = tenantItems.filter((item) => item.status === "active").length;
   const currentTenant = tenantItems.find((item) => item.is_current) ?? null;
   const totalMembers = tenantItems.reduce((sum, item) => sum + item.member_count, 0);
+  const platformUnavailable =
+    !connectivity.browserOnline || !connectivity.backendReachable;
+  const tenantDataUnavailable = tenantsQuery.isError || platformUnavailable;
+  const tenantStatsUnavailable = tenantDataUnavailable || !tenantsQuery.data;
+  const tenantActionsUnavailable = tenantStatsUnavailable;
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <div className="table-summary">
-        <StatisticCard statistic={{ title: "租户总数", value: tenantsQuery.data?.total ?? 0, suffix: "个" }} />
-        <StatisticCard statistic={{ title: "启用工作空间", value: activeCount, suffix: "个" }} />
-        <StatisticCard statistic={{ title: "团队成员", value: totalMembers, suffix: "人" }} />
-        <StatisticCard statistic={{ title: "当前工作空间", value: currentTenant?.name ?? "未选择" }} />
+        <StatisticCard
+          statistic={{
+            title: "租户总数",
+            value: tenantsQuery.data?.total ?? 0,
+            suffix: tenantStatsUnavailable ? undefined : "个",
+            formatter: tenantStatsUnavailable ? () => "-" : undefined,
+          }}
+        />
+        <StatisticCard
+          statistic={{
+            title: "启用工作空间",
+            value: activeCount,
+            suffix: tenantStatsUnavailable ? undefined : "个",
+            formatter: tenantStatsUnavailable ? () => "-" : undefined,
+          }}
+        />
+        <StatisticCard
+          statistic={{
+            title: "团队成员",
+            value: totalMembers,
+            suffix: tenantStatsUnavailable ? undefined : "人",
+            formatter: tenantStatsUnavailable ? () => "-" : undefined,
+          }}
+        />
+        <StatisticCard
+          statistic={{
+            title: "当前工作空间",
+            value: currentTenant?.name ?? "未选择",
+            formatter: tenantStatsUnavailable ? () => "-" : undefined,
+          }}
+        />
       </div>
+
+      {tenantsQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="多租户工作空间加载失败"
+          description={getRequestErrorDescription(
+            tenantsQuery.error,
+            "当前无法获取工作空间数据，请稍后重试。",
+          )}
+          action={(
+            <Button size="small" onClick={() => void tenantsQuery.refetch()}>
+              重新加载
+            </Button>
+          )}
+        />
+      ) : null}
 
       <ProCard
         title="当前工作空间"
@@ -135,7 +195,12 @@ export function TenantManagementPage() {
           ) : null
         }
       >
-        {currentTenant ? (
+        {tenantDataUnavailable ? (
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description="平台服务暂不可达，当前工作空间无法确认"
+          />
+        ) : currentTenant ? (
           <Space direction="vertical" size={8} style={{ width: "100%" }}>
             <HorizontalText value={currentTenant.workspace_name} strong maxWidth={520} />
             <Typography.Text type="secondary">
@@ -147,25 +212,18 @@ export function TenantManagementPage() {
         )}
       </ProCard>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          initialValues={filters}
-          submitter={{
-            searchConfig: {
-              submitText: "工作空间筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      <StandardFilterCard
+        title="工作空间筛选"
+        initialValues={filters}
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
               status: values.status ?? "",
             });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-        >
+        }}
+      >
           <ProFormText
             name="keyword"
             label="关键字"
@@ -180,21 +238,27 @@ export function TenantManagementPage() {
             ]}
             placeholder="全部状态"
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProTable<TenantItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={tenantsQuery.isLoading}
+        loading={tenantsQuery.isLoading || tenantsQuery.isFetching}
         dataSource={tenantItems}
+        locale={{
+          emptyText: tenantDataUnavailable
+            ? "平台服务暂不可达，正在等待自动恢复"
+            : "当前筛选条件下暂无工作空间记录",
+        }}
         headerTitle="多租户工作空间列表"
         toolBarRender={() => [
           <Button
             key="create-tenant"
             type="primary"
-            disabled={!hasPermission(user, "tenant.manage")}
+            disabled={
+              tenantActionsUnavailable || !hasPermission(user, "tenant.manage")
+            }
             onClick={() => setCreateVisible(true)}
           >
             新建工作空间
@@ -281,7 +345,10 @@ export function TenantManagementPage() {
                 <Button
                   size="small"
                   type="link"
-                  disabled={!hasPermission(user, "tenant.manage")}
+                  disabled={
+                    tenantActionsUnavailable ||
+                    !hasPermission(user, "tenant.manage")
+                  }
                   onClick={() => setEditingTenant(record)}
                 >
                   编辑
@@ -289,7 +356,11 @@ export function TenantManagementPage() {
                 <Button
                   size="small"
                   type="link"
-                  disabled={record.is_current || !hasPermission(user, "tenant.manage")}
+                  disabled={
+                    tenantActionsUnavailable ||
+                    record.is_current ||
+                    !hasPermission(user, "tenant.manage")
+                  }
                   loading={switchMutation.isPending}
                   onClick={() => switchMutation.mutate(record.id)}
                 >
@@ -305,10 +376,18 @@ export function TenantManagementPage() {
         title="新建工作空间"
         open={createVisible}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setCreateVisible(false),
         }}
+        submitter={{
+          submitButtonProps: { disabled: tenantActionsUnavailable },
+        }}
         onFinish={async (values) => {
+          if (tenantActionsUnavailable) {
+            message.warning("平台服务暂不可达，当前无法创建工作空间");
+            return false;
+          }
+
           await createMutation.mutateAsync({
             tenant_code: values.tenant_code!,
             name: values.name!,
@@ -348,8 +427,11 @@ export function TenantManagementPage() {
         title="编辑工作空间"
         open={Boolean(editingTenant)}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setEditingTenant(null),
+        }}
+        submitter={{
+          submitButtonProps: { disabled: tenantActionsUnavailable },
         }}
         initialValues={
           editingTenant
@@ -366,7 +448,10 @@ export function TenantManagementPage() {
             : undefined
         }
         onFinish={async (values) => {
-          if (!editingTenant) {
+          if (!editingTenant || tenantActionsUnavailable) {
+            if (tenantActionsUnavailable) {
+              message.warning("平台服务暂不可达，当前无法保存工作空间");
+            }
             return false;
           }
 
@@ -387,7 +472,13 @@ export function TenantManagementPage() {
           return true;
         }}
       >
-        <ProFormText name="tenant_code" label="租户编码" rules={[{ required: true }]} />
+        <ProFormText
+          name="tenant_code"
+          label="租户编码"
+          rules={[{ required: true }]}
+          fieldProps={{ disabled: true }}
+          extra="创建后不可修改"
+        />
         <ProFormText name="name" label="租户名称" rules={[{ required: true }]} />
         <ProFormText
           name="workspace_name"

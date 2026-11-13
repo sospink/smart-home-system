@@ -29,6 +29,10 @@ export type ProjectItem = {
    * 项目备注
    */
   remarks: string
+  /**
+   * 是否已经保存画布内容
+   */
+  hasContent: boolean
 }
 
 export interface ProjectListResult {

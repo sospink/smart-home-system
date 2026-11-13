@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"smart-home-system/se-system-backend/internal/auth"
+	"smart-home-system/se-system-backend/internal/bootstrap"
 	"smart-home-system/se-system-backend/internal/model"
 
 	"github.com/redis/go-redis/v9"
@@ -78,8 +79,27 @@ func (s *TenantService) ListTenants(
 ) (*TenantListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	currentTenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
 	dbQuery := s.db.WithContext(ctx).Model(&model.Tenant{})
+	if claims, ok := auth.ClaimsFromContext(ctx); ok && claims.UserID > 0 {
+		// 登录用户只有具备租户管理权限时才能查看全部工作空间；只读角色仅能看到当前会话工作空间。
+		var role model.Role
+		if err := s.db.WithContext(ctx).
+			Where("tenant_code = ? AND code = ?", currentTenantCode, claims.RoleCode).
+			First(&role).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return nil, newAccessError("当前工作空间未配置登录用户角色")
+			}
+			return nil, fmt.Errorf("查询租户访问角色失败: %w", err)
+		}
+		if !containsPermissionCode(splitPermissionCodes(role.PermissionCodes), "tenant.manage") {
+			dbQuery = dbQuery.Where("tenant_code = ?", currentTenantCode)
+		}
+	}
 
 	keyword := strings.TrimSpace(query.Keyword)
 	if keyword != "" {
@@ -113,10 +133,6 @@ func (s *TenantService) ListTenants(
 	}
 
 	result := make([]TenantListItem, 0, len(tenants))
-	currentTenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
-	if err != nil {
-		currentTenantCode = defaultTenantCode
-	}
 	for _, tenant := range tenants {
 		item := toTenantListItem(tenant)
 		item.IsCurrent = item.TenantCode == currentTenantCode
@@ -141,8 +157,20 @@ func (s *TenantService) CreateTenant(
 		return nil, err
 	}
 
-	if err := s.db.WithContext(ctx).Create(tenant).Error; err != nil {
-		return nil, fmt.Errorf("创建租户失败: %w", err)
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 工作空间和基础角色必须同时落库，避免创建出无法新增用户的空工作空间。
+		if err := tx.Create(tenant).Error; err != nil {
+			return fmt.Errorf("创建租户失败: %w", err)
+		}
+
+		roles := buildDefaultTenantRoles(tenant.TenantCode)
+		if err := tx.Create(&roles).Error; err != nil {
+			return fmt.Errorf("创建工作空间基础角色失败: %w", err)
+		}
+
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	result := toTenantListItem(*tenant)
@@ -170,8 +198,10 @@ func (s *TenantService) UpdateTenant(
 	if err != nil {
 		return nil, err
 	}
+	if nextTenant.TenantCode != tenant.TenantCode {
+		return nil, fmt.Errorf("租户编码创建后不可修改")
+	}
 
-	tenant.TenantCode = nextTenant.TenantCode
 	tenant.Name = nextTenant.Name
 	tenant.WorkspaceName = nextTenant.WorkspaceName
 	tenant.Status = nextTenant.Status
@@ -187,6 +217,23 @@ func (s *TenantService) UpdateTenant(
 
 	result := toTenantListItem(tenant)
 	return &result, nil
+}
+
+// buildDefaultTenantRoles 负责把系统基础角色定义转换为指定工作空间的入库数据。
+func buildDefaultTenantRoles(tenantCode string) []model.Role {
+	definitions := bootstrap.DefaultRoleDefinitions()
+	roles := make([]model.Role, 0, len(definitions))
+	for _, definition := range definitions {
+		roles = append(roles, model.Role{
+			TenantCode:      tenantCode,
+			Code:            definition.Code,
+			Name:            definition.Name,
+			Description:     definition.Description,
+			PermissionCodes: strings.Join(definition.PermissionCodes, ","),
+		})
+	}
+
+	return roles
 }
 
 // SwitchTenant 负责切换当前登录用户会话的工作空间，而不是修改全局唯一当前租户。
@@ -212,6 +259,26 @@ func (s *TenantService) SwitchTenant(
 	claims, ok := auth.ClaimsFromContext(ctx)
 	if !ok || claims.UserID == 0 {
 		return nil, newAccessError("缺少当前用户会话，无法切换工作空间")
+	}
+	var currentUser model.User
+	if err := s.db.WithContext(ctx).Where("id = ?", claims.UserID).First(&currentUser).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前登录用户不存在，无法切换工作空间")
+		}
+		return nil, fmt.Errorf("查询当前登录用户失败: %w", err)
+	}
+	if currentUser.Status != "active" {
+		return nil, newAccessError("当前登录用户已停用，无法切换工作空间")
+	}
+
+	var targetRole model.Role
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ? AND code = ?", tenant.TenantCode, currentUser.RoleCode).
+		First(&targetRole).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("目标工作空间未配置当前用户角色，无法切换")
+		}
+		return nil, fmt.Errorf("查询目标工作空间角色失败: %w", err)
 	}
 
 	if err := persistCurrentTenantCode(ctx, s.redis, claims.UserID, tenant.TenantCode); err != nil {

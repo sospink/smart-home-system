@@ -5,6 +5,7 @@ import {
   LinkOutlined,
 } from "@ant-design/icons";
 import { ProCard, StatisticCard } from "@ant-design/pro-components";
+import JSZip from "jszip";
 import {
   App,
   Button,
@@ -17,11 +18,24 @@ import {
 import { useMemo, useState } from "react";
 
 import { CodePreview } from "../../components/common/code-preview";
+import jsQuickstart from "../../content/sdk-packages/javascript/examples/quickstart.mjs?raw";
+import jsPackageJson from "../../content/sdk-packages/javascript/package.json?raw";
+import jsReadme from "../../content/sdk-packages/javascript/README.md?raw";
+import jsIndexDts from "../../content/sdk-packages/javascript/src/index.d.ts?raw";
+import jsIndex from "../../content/sdk-packages/javascript/src/index.js?raw";
+import pyQuickstart from "../../content/sdk-packages/python/examples/quickstart.py?raw";
+import pyProjectToml from "../../content/sdk-packages/python/pyproject.toml?raw";
+import pyReadme from "../../content/sdk-packages/python/README.md?raw";
+import pyInit from "../../content/sdk-packages/python/smart_home_sdk/__init__.py?raw";
+import pyClient from "../../content/sdk-packages/python/smart_home_sdk/client.py?raw";
+import { copyTextToClipboard } from "../../lib/clipboard";
 
 type SdkLanguage = "JavaScript" | "Python";
+type SdkCodeLanguage = "javascript" | "python";
 
 interface SdkPackageSpec {
   language: SdkLanguage;
+  codeLanguage: SdkCodeLanguage;
   packageName: string;
   version: string;
   runtime: string;
@@ -30,133 +44,86 @@ interface SdkPackageSpec {
   quickStartCode: string;
   capabilities: string[];
   artifactName: string;
-  artifactContent: string;
+  artifactRoot: string;
+  artifactFiles: Array<{
+    path: string;
+    content: string;
+  }>;
 }
 
 const sdkPackages: SdkPackageSpec[] = [
   {
     language: "JavaScript",
+    codeLanguage: "javascript",
     packageName: "@smart-home/sdk",
     version: "v1.2.0",
-    runtime: "Node.js 20+ / 浏览器",
-    installCommand: "npm install @smart-home/sdk",
+    runtime: "Node.js 20+ / 浏览器 fetch",
+    installCommand: "npm install ./smart-home-sdk-js",
     quickStartTitle: "JavaScript 快速接入",
-    quickStartCode: `import { SmartHomeClient } from "@smart-home/sdk";
-
-const client = new SmartHomeClient({
-  baseURL: "https://api.smart-home.local/api/v1",
-  accessToken: "your-access-token",
-});
-
-async function bootstrap() {
-  const devices = await client.devices.list({ page: 1, pageSize: 20 });
-  console.log("设备数量", devices.total);
-
-  await client.devices.control(1, {
-    action: "toggle",
-    operator: "developer-demo",
-  });
-}
-
-bootstrap();`,
-    capabilities: [
-      "认证鉴权",
-      "设备列表",
-      "设备控制",
-      "应用发布查询",
-      "审计日志查询",
-    ],
-    artifactName: "smart-home-sdk-javascript.ts",
-    artifactContent: `export class SmartHomeClient {
-  constructor(private readonly options: { baseURL: string; accessToken: string }) {}
-
-  async request(path: string, init: RequestInit = {}) {
-    return fetch(\`\${this.options.baseURL}\${path}\`, {
-      ...init,
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: \`Bearer \${this.options.accessToken}\`,
-        ...(init.headers || {}),
-      },
-    }).then((response) => response.json());
-  }
-
-  devices = {
-    list: (params: { page: number; pageSize: number }) =>
-      this.request(\`/devices?page=\${params.page}&pageSize=\${params.pageSize}\`),
-    control: (deviceId: number, payload: { action: string; operator: string }) =>
-      this.request(\`/devices/\${deviceId}/control\`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      }),
-  };
-}
-`,
-  },
-  {
-    language: "Python",
-    packageName: "smart-home-sdk",
-    version: "v1.2.0",
-    runtime: "Python 3.11+",
-    installCommand: "pip install smart-home-sdk",
-    quickStartTitle: "Python 快速接入",
-    quickStartCode: `from smart_home_sdk import SmartHomeClient
-
-client = SmartHomeClient(
-    base_url="https://api.smart-home.local/api/v1",
-    access_token="your-access-token",
-)
-
-devices = client.devices.list(page=1, page_size=20)
-print("设备数量", devices["total"])
-
-client.devices.control(
-    device_id=1,
-    action="toggle",
-    operator="developer-demo",
-)`,
+    quickStartCode: jsQuickstart,
     capabilities: [
       "认证鉴权",
       "设备列表",
       "设备控制",
       "数据查询",
       "应用发布查询",
+      "审计日志查询",
     ],
-    artifactName: "smart_home_sdk_python.py",
-    artifactContent: `import requests
-
-
-class SmartHomeClient:
-    def __init__(self, base_url: str, access_token: str) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.access_token = access_token
-
-    def _request(self, path: str, method: str = "GET", **kwargs):
-        headers = kwargs.pop("headers", {})
-        headers.update(
-            {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.access_token}",
-            }
-        )
-        response = requests.request(method, f"{self.base_url}{path}", headers=headers, **kwargs)
-        response.raise_for_status()
-        return response.json()
-
-    class devices:
-        @staticmethod
-        def list(page: int, page_size: int):
-            raise NotImplementedError("请在应用中基于客户端实例封装 list 调用")
-`,
+    artifactName: "smart-home-sdk-js.zip",
+    artifactRoot: "smart-home-sdk-js",
+    artifactFiles: [
+      { path: "package.json", content: jsPackageJson },
+      { path: "README.md", content: jsReadme },
+      { path: "src/index.js", content: jsIndex },
+      { path: "src/index.d.ts", content: jsIndexDts },
+      { path: "examples/quickstart.mjs", content: jsQuickstart },
+    ],
+  },
+  {
+    language: "Python",
+    codeLanguage: "python",
+    packageName: "smart-home-sdk",
+    version: "v1.2.0",
+    runtime: "Python 3.11+ / requests",
+    installCommand: "pip install ./smart-home-sdk-python",
+    quickStartTitle: "Python 快速接入",
+    quickStartCode: pyQuickstart,
+    capabilities: [
+      "认证鉴权",
+      "设备列表",
+      "设备控制",
+      "数据查询",
+      "应用发布查询",
+      "审计日志查询",
+    ],
+    artifactName: "smart-home-sdk-python.zip",
+    artifactRoot: "smart-home-sdk-python",
+    artifactFiles: [
+      { path: "pyproject.toml", content: pyProjectToml },
+      { path: "README.md", content: pyReadme },
+      { path: "smart_home_sdk/__init__.py", content: pyInit },
+      { path: "smart_home_sdk/client.py", content: pyClient },
+      { path: "examples/quickstart.py", content: pyQuickstart },
+    ],
   },
 ];
 
-function downloadArtifact(fileName: string, content: string) {
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+async function downloadSdkPackage(spec: SdkPackageSpec) {
+  const zip = new JSZip();
+  const root = zip.folder(spec.artifactRoot);
+  if (!root) {
+    throw new Error("SDK 源码包初始化失败");
+  }
+
+  spec.artifactFiles.forEach((file) => {
+    root.file(file.path, file.content);
+  });
+
+  const blob = await zip.generateAsync({ type: "blob" });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = url;
-  anchor.download = fileName;
+  anchor.download = spec.artifactName;
   anchor.click();
   URL.revokeObjectURL(url);
 }
@@ -165,6 +132,7 @@ function downloadArtifact(fileName: string, content: string) {
 export function DeveloperSdkPage() {
   const { message } = App.useApp();
   const [language, setLanguage] = useState<SdkLanguage>("JavaScript");
+  const [downloading, setDownloading] = useState(false);
 
   const currentSpec = useMemo(
     () =>
@@ -173,8 +141,26 @@ export function DeveloperSdkPage() {
   );
 
   const handleCopy = async (value: string, successText: string) => {
-    await navigator.clipboard.writeText(value);
-    message.success(successText);
+    const copied = await copyTextToClipboard(value);
+    if (copied) {
+      message.success(successText);
+      return;
+    }
+
+    message.error("复制失败，请手动选择内容");
+  };
+
+  const handleDownload = async () => {
+    try {
+      setDownloading(true);
+      await downloadSdkPackage(currentSpec);
+      message.success(`${currentSpec.language} SDK 源码包已生成`);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : "SDK 源码包下载失败";
+      message.error(errorMessage);
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -197,8 +183,8 @@ export function DeveloperSdkPage() {
         <StatisticCard
           statistic={{
             title: "能力说明",
-            value: "双语言",
-            description: "多语言 SDK 与下载入口",
+            value: "本地包",
+            description: "可安装源码包与最小示例",
           }}
         />
       </div>
@@ -206,8 +192,8 @@ export function DeveloperSdkPage() {
       <ProCard
         title="SDK 语言选择"
         extra={
-          <Tag color="blue" bordered={false}>
-            至少覆盖 JavaScript + Python
+          <Tag color="blue">
+            本地源码包覆盖 JavaScript + Python
           </Tag>
         }
       >
@@ -262,7 +248,7 @@ export function DeveloperSdkPage() {
                 },
                 {
                   key: "install",
-                  label: "安装命令",
+                  label: "本地安装",
                   children: (
                     <Space size={8}>
                       <Typography.Text code>
@@ -298,14 +284,10 @@ export function DeveloperSdkPage() {
               <Button
                 type="primary"
                 icon={<CloudDownloadOutlined />}
-                onClick={() =>
-                  downloadArtifact(
-                    currentSpec.artifactName,
-                    currentSpec.artifactContent,
-                  )
-                }
+                loading={downloading}
+                onClick={() => void handleDownload()}
               >
-                下载 {currentSpec.language} SDK
+                下载 {currentSpec.language} 源码包
               </Button>
               <Button
                 icon={<CopyOutlined />}
@@ -328,19 +310,24 @@ export function DeveloperSdkPage() {
           extra={
             <Space size={8}>
               <Tag icon={<AppstoreOutlined />} color="processing">
-                SDK 接入示例
+                本地 SDK 示例
               </Tag>
-              <Tag icon={<LinkOutlined />}>支持直接下载</Tag>
+              <Tag icon={<LinkOutlined />}>未发布到公共仓库</Tag>
             </Space>
           }
         >
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
             <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-              当前页面用于展示 {currentSpec.language} SDK
-              的安装方式、快速接入流程与示例代码， 支持现场直接下载 SDK
-              示例文件并复制接入代码。
+              当前页面提供 {currentSpec.language} SDK 本地源码包、可安装说明与最小运行示例。
+              源码包直接调用现有 /api/v1 接口，未发布到 npm / pip 公共仓库。
             </Typography.Paragraph>
-            <CodePreview title="快速接入代码" code={currentSpec.quickStartCode} minHeight={260} maxHeight={520} />
+            <CodePreview
+              title="快速接入代码"
+              code={currentSpec.quickStartCode}
+              language={currentSpec.codeLanguage}
+              minHeight={260}
+              maxHeight={520}
+            />
           </Space>
         </ProCard>
       </ProCard>

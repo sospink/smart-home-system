@@ -34,10 +34,7 @@
           <img :src="themeColorLogo" />
         </div>
       </div>
-      <div class="model-footer">
-        中国色列表来自于：
-        <n-a href="http://zhongguose.com" target="_blank">http://zhongguose.com</n-a>
-      </div>
+      <div class="model-footer">内置中国传统色参考色板</div>
     </div>
   </n-modal>
 </template>

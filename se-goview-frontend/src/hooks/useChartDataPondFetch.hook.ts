@@ -16,6 +16,7 @@ type DataPondMapType = {
 
 // 数据池 Map 中请求对应 callback
 const mittDataPondMap = new Map<string, DataPondMapType[]>()
+const dataPondCleanupMap = new Map<string, () => void>()
 
 // 创建单个数据项轮询接口
 const newPondItemInterval = (
@@ -24,9 +25,7 @@ const newPondItemInterval = (
   dataPondMapItem?: DataPondMapType[]
 ) => {
   if (!dataPondMapItem) return
-  let fetchInterval: any = 0
-
-  clearInterval(fetchInterval)
+  let fetchInterval: ReturnType<typeof setInterval> | undefined
 
   // 请求
   const fetchFn = async () => {
@@ -48,7 +47,7 @@ const newPondItemInterval = (
     }
   }
 
-  watch(
+  const stopRequestWatch = watch(
     () => requestDataPondItem.value.dataPondRequestConfig.requestParams.Params,
     () => {
       fetchFn()
@@ -76,6 +75,11 @@ const newPondItemInterval = (
   const unit = targetInterval ? targetUnit : globalUnit
   // 开启轮询
   if (time) fetchInterval = setInterval(fetchFn, intervalUnitHandle(time, unit))
+
+  return () => {
+    stopRequestWatch()
+    if (fetchInterval) clearInterval(fetchInterval)
+  }
 }
 
 /**
@@ -104,6 +108,8 @@ export const useChartDataPondFetch = () => {
 
   // 清除旧数据
   const clearMittDataPondMap = () => {
+    dataPondCleanupMap.forEach(cleanup => cleanup())
+    dataPondCleanupMap.clear()
     mittDataPondMap.clear()
   }
 
@@ -117,7 +123,13 @@ export const useChartDataPondFetch = () => {
         return requestGlobalConfig.requestDataPond.find(item => item.dataPondId === pondKey)
       }) as ComputedRef<RequestDataPondItemType>
       if (requestDataPondItem.value) {
-        newPondItemInterval(chartEditStore.requestGlobalConfig, requestDataPondItem, mittDataPondMap.get(pondKey))
+        dataPondCleanupMap.get(pondKey)?.()
+        const cleanup = newPondItemInterval(
+          chartEditStore.requestGlobalConfig,
+          requestDataPondItem,
+          mittDataPondMap.get(pondKey)
+        )
+        if (cleanup) dataPondCleanupMap.set(pondKey, cleanup)
       }
     }
   }

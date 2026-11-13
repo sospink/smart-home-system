@@ -1,8 +1,8 @@
 import { request } from "../lib/request";
-import type { ApiResponse, AuditLogItem } from "../types/api";
+import type { ApiResponse, AuditLogListParams, AuditLogListResult } from "../types/api";
 
-export function listAuditLogs() {
+export function listAuditLogs(params: AuditLogListParams) {
   return request
-    .get<ApiResponse<AuditLogItem[]>>("/audit/logs")
+    .get<ApiResponse<AuditLogListResult>>("/audit/logs", { params })
     .then((response) => response.data.data);
 }

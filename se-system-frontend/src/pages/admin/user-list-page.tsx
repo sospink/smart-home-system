@@ -1,11 +1,9 @@
 import {
   ModalForm,
-  ProCard,
   ProFormSelect,
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -20,11 +18,18 @@ import {
   Typography,
   message,
 } from "antd";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
+import { getRequestErrorDescription } from "../../lib/request";
 import {
   createUser,
   deleteUser,
+  importUsers,
   listUsers,
   resetUserPassword,
   updateUserStatus,
@@ -32,7 +37,11 @@ import {
 import { hasPermission } from "../../lib/permissions";
 import { listRoles } from "../../services/roles";
 import { useAuthStore } from "../../stores/auth-store";
-import type { CreateUserPayload, UserListItem } from "../../types/api";
+import type {
+  BatchImportUserPayload,
+  CreateUserPayload,
+  UserListItem,
+} from "../../types/api";
 
 interface UserFilters {
   keyword: string;
@@ -70,29 +79,65 @@ function formatDateTime(value: string) {
   }).format(new Date(value));
 }
 
-function parseBatchImportRows(rows: string): CreateUserPayload[] {
-  return rows
+function parseBatchImportRows(rows: string): BatchImportUserPayload[] {
+  const lines = rows
     .split("\n")
     .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split(",").map((item) => item.trim());
-      const [username, displayName, email, roleCode, password] = parts;
+    .filter(Boolean);
 
-      return {
-        username,
-        display_name: displayName,
-        email,
-        role_code: roleCode || "developer",
-        password,
-      };
-    });
+  if (lines.length === 0) {
+    throw new Error("请至少输入一条导入记录");
+  }
+  if (lines.length > 100) {
+    throw new Error("单次最多导入 100 条开发者账号");
+  }
+
+  const usernames = new Map<string, number>();
+  return lines.map((line, index) => {
+    const rowNumber = index + 1;
+    const parts = line.split(",").map((item) => item.trim());
+    if (parts.length !== 5) {
+      throw new Error(`第 ${rowNumber} 行应包含 5 列`);
+    }
+
+    const [username, displayName, email, roleCode, password] = parts;
+    if (!username || !displayName || !password) {
+      throw new Error(`第 ${rowNumber} 行账号、姓名和初始密码不能为空`);
+    }
+    if (password.length < 8) {
+      throw new Error(`第 ${rowNumber} 行初始密码至少 8 位`);
+    }
+    if (roleCode && roleCode.toLowerCase() !== "developer") {
+      throw new Error(`第 ${rowNumber} 行仅允许导入开发者账号`);
+    }
+
+    const normalizedUsername = username.toLowerCase();
+    const previousRow = usernames.get(normalizedUsername);
+    if (previousRow) {
+      throw new Error(`第 ${rowNumber} 行账号与第 ${previousRow} 行重复`);
+    }
+    usernames.set(normalizedUsername, rowNumber);
+
+    return {
+      username,
+      display_name: displayName,
+      email,
+      role_code: "developer",
+      password,
+    };
+  });
 }
 
-// 合同第53、54条：用户与权限管理页必须具备可演示的账号管理闭环。
+// 合同第53、54、55条：用户与权限管理页必须具备真实账号管理与批量导入闭环。
 export function UserListPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
+  const canManageUsers = hasPermission(user, "user.manage");
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
   const [filters, setFilters] = useState(initialFilters);
   const [pagination, setPagination] = useState<UserPagination>({
     current: 1,
@@ -112,6 +157,7 @@ export function UserListPage() {
         roleCode: filters.roleCode,
         status: filters.status,
       }),
+    enabled: canManageUsers,
   });
 
   const rolesQuery = useQuery({
@@ -121,6 +167,7 @@ export function UserListPage() {
         page: 1,
         pageSize: 100,
       }),
+    enabled: canManageUsers,
   });
 
   const createMutation = useMutation({
@@ -130,7 +177,14 @@ export function UserListPage() {
       setCreateVisible(false);
       void queryClient.invalidateQueries({ queryKey: ["users"] });
     },
-    onError: () => message.error("创建用户失败，请检查参数是否重复"),
+    onError: (error) =>
+      message.error(
+        getRequestErrorDescription(error, "创建用户失败，请检查账号是否重复"),
+      ),
+  });
+
+  const batchImportMutation = useMutation({
+    mutationFn: (users: BatchImportUserPayload[]) => importUsers({ users }),
   });
 
   const statusMutation = useMutation({
@@ -145,7 +199,8 @@ export function UserListPage() {
       message.success("更新用户状态成功");
       void queryClient.invalidateQueries({ queryKey: ["users"] });
     },
-    onError: () => message.error("更新用户状态失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "更新用户状态失败")),
   });
 
   const deleteMutation = useMutation({
@@ -154,7 +209,8 @@ export function UserListPage() {
       message.success("删除用户成功");
       void queryClient.invalidateQueries({ queryKey: ["users"] });
     },
-    onError: () => message.error("删除用户失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "删除用户失败")),
   });
 
   const resetPasswordMutation = useMutation({
@@ -170,20 +226,26 @@ export function UserListPage() {
       setResetTarget(null);
       void queryClient.invalidateQueries({ queryKey: ["users"] });
     },
-    onError: () => message.error("重置密码失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "重置密码失败")),
   });
 
   const filteredUsers = useMemo(
     () => usersQuery.data?.items ?? [],
     [usersQuery.data],
   );
-
-  const activeCount = filteredUsers.filter(
-    (user) => user.status === "active",
-  ).length;
-  const disabledCount = filteredUsers.filter(
-    (user) => user.status === "disabled",
-  ).length;
+  const platformUnavailable =
+    !connectivity.browserOnline || !connectivity.backendReachable;
+  const userDataUnavailable =
+    canManageUsers && (usersQuery.isError || platformUnavailable);
+  const userStatsUnavailable =
+    canManageUsers && (userDataUnavailable || !usersQuery.data);
+  const userActionsUnavailable =
+    !canManageUsers || userStatsUnavailable;
+  const roleOptionsUnavailable =
+    rolesQuery.isError || platformUnavailable || !rolesQuery.data;
+  const createUnavailable =
+    userActionsUnavailable || roleOptionsUnavailable;
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
@@ -191,15 +253,26 @@ export function UserListPage() {
         <StatisticCard
           statistic={{
             title: "用户总数",
-            value: usersQuery.data?.total ?? 0,
-            suffix: "人",
+            value: canManageUsers ? usersQuery.data?.total ?? 0 : "-",
+            suffix: canManageUsers && !userStatsUnavailable ? "人" : undefined,
+            formatter: userStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
-          statistic={{ title: "启用账号", value: activeCount, suffix: "人" }}
+          statistic={{
+            title: "启用账号",
+            value: canManageUsers ? usersQuery.data?.active_count ?? 0 : "-",
+            suffix: canManageUsers && !userStatsUnavailable ? "人" : undefined,
+            formatter: userStatsUnavailable ? () => "-" : undefined,
+          }}
         />
         <StatisticCard
-          statistic={{ title: "停用账号", value: disabledCount, suffix: "人" }}
+          statistic={{
+            title: "停用账号",
+            value: canManageUsers ? usersQuery.data?.disabled_count ?? 0 : "-",
+            suffix: canManageUsers && !userStatsUnavailable ? "人" : undefined,
+            formatter: userStatsUnavailable ? () => "-" : undefined,
+          }}
         />
         <StatisticCard
           statistic={{
@@ -209,25 +282,52 @@ export function UserListPage() {
         />
       </div>
 
-      {usersQuery.isError ? (
+      {!canManageUsers ? (
+        <Alert
+          showIcon
+          type="info"
+          message="当前账号无用户管理权限"
+          description="用户账号数据仅向具备用户管理权限的角色开放。"
+        />
+      ) : usersQuery.isError ? (
         <Alert
           showIcon
           type="error"
           message="用户账号列表加载失败"
-          description="当前无法获取用户账号数据，请稍后刷新重试。"
+          description={getRequestErrorDescription(
+            usersQuery.error,
+            "当前无法获取用户账号数据，请稍后重试。",
+          )}
+          action={(
+            <Button size="small" onClick={() => void usersQuery.refetch()}>
+              重新加载
+            </Button>
+          )}
         />
       ) : null}
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          submitter={{
-            searchConfig: {
-              submitText: "应用筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      {canManageUsers && rolesQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="角色候选加载失败"
+          description={getRequestErrorDescription(
+            rolesQuery.error,
+            "当前无法获取可分配角色，新增用户暂不可用。",
+          )}
+          action={(
+            <Button size="small" onClick={() => void rolesQuery.refetch()}>
+              重新加载
+            </Button>
+          )}
+        />
+      ) : null}
+
+      {canManageUsers ? <>
+      <StandardFilterCard
+        title="用户筛选"
+        initialValues={initialFilters}
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
               roleCode: values.roleCode ?? "",
@@ -235,9 +335,8 @@ export function UserListPage() {
             });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-          initialValues={initialFilters}
-        >
+        }}
+      >
           <ProFormText
             name="keyword"
             label="关键字"
@@ -259,16 +358,20 @@ export function UserListPage() {
               { label: "停用", value: "disabled" },
             ]}
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProTable<UserListItem>
         rowKey="id"
         search={false}
-        loading={usersQuery.isLoading}
-        dataSource={filteredUsers}
+        options={false}
+        loading={usersQuery.isLoading || usersQuery.isFetching}
+        dataSource={userDataUnavailable ? [] : filteredUsers}
         locale={{
-          emptyText: usersQuery.isLoading ? "用户账号加载中" : <Empty description="当前筛选条件下暂无用户账号" />,
+          emptyText: userDataUnavailable
+            ? <Empty description="平台服务暂不可达，正在等待自动恢复" />
+            : usersQuery.isLoading
+              ? "用户账号加载中"
+              : <Empty description="当前筛选条件下暂无用户账号" />,
         }}
         scroll={{ x: "max-content", scrollToFirstRowOnChange: true }}
         toolBarRender={() => [
@@ -277,7 +380,7 @@ export function UserListPage() {
           </Button>,
           <Button
             key="batch"
-            disabled={!hasPermission(user, "user.manage")}
+            disabled={userActionsUnavailable}
             onClick={() => setBatchVisible(true)}
           >
             批量导入
@@ -285,7 +388,7 @@ export function UserListPage() {
           <Button
             key="create"
             type="primary"
-            disabled={!hasPermission(user, "user.manage")}
+            disabled={createUnavailable}
             onClick={() => setCreateVisible(true)}
           >
             新增用户
@@ -347,7 +450,7 @@ export function UserListPage() {
                 checked={record.status === "active"}
                 checkedChildren="启用"
                 unCheckedChildren="停用"
-                disabled={!hasPermission(user, "user.manage")}
+                disabled={userActionsUnavailable || record.id === user?.id}
                 loading={statusMutation.isPending}
                 onChange={(checked) =>
                   statusMutation.mutate({
@@ -372,7 +475,7 @@ export function UserListPage() {
             render: (_, record) => [
               <Typography.Link
                 key="toggle"
-                disabled={!hasPermission(user, "user.manage")}
+                disabled={userActionsUnavailable || record.id === user?.id}
                 onClick={() =>
                   statusMutation.mutate({
                     userId: record.id,
@@ -384,7 +487,7 @@ export function UserListPage() {
               </Typography.Link>,
               <Typography.Link
                 key="reset"
-                disabled={!hasPermission(user, "user.manage")}
+                disabled={userActionsUnavailable}
                 onClick={() => setResetTarget(record)}
               >
                 重置密码
@@ -392,30 +495,43 @@ export function UserListPage() {
               <Popconfirm
                 key="delete"
                 title="确定删除该用户吗？"
-                disabled={!hasPermission(user, "user.manage")}
+                disabled={userActionsUnavailable || record.id === user?.id}
                 onConfirm={() => deleteMutation.mutate(record.id)}
               >
-                <Typography.Link type="danger">删除</Typography.Link>
+                <Typography.Link
+                  type="danger"
+                  disabled={userActionsUnavailable || record.id === user?.id}
+                >
+                  删除
+                </Typography.Link>
               </Popconfirm>,
             ],
           },
         ]}
       />
 
+      </> : null}
+
       <ModalForm<CreateUserPayload>
         title="新增用户"
         open={createVisible}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setCreateVisible(false),
         }}
         onOpenChange={setCreateVisible}
         submitter={{
           submitButtonProps: {
             loading: createMutation.isPending,
+            disabled: createUnavailable,
           },
         }}
         onFinish={async (values) => {
+          if (createUnavailable) {
+            message.warning("用户或角色数据尚未就绪，当前无法新增用户");
+            return false;
+          }
+
           await createMutation.mutateAsync(values);
           return true;
         }}
@@ -447,6 +563,10 @@ export function UserListPage() {
             label: item.name,
             value: item.code,
           }))}
+          disabled={roleOptionsUnavailable}
+          fieldProps={{
+            loading: rolesQuery.isLoading || rolesQuery.isFetching,
+          }}
         />
       </ModalForm>
 
@@ -454,36 +574,40 @@ export function UserListPage() {
         title="批量导入用户"
         open={batchVisible}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setBatchVisible(false),
         }}
         onOpenChange={setBatchVisible}
         submitter={{
           submitButtonProps: {
-            loading: createMutation.isPending,
+            loading: batchImportMutation.isPending,
+            disabled: userActionsUnavailable,
           },
         }}
         onFinish={async (values) => {
-          const payloads = parseBatchImportRows(values.rows);
-          if (payloads.length === 0) {
-            message.warning("请至少输入一条导入记录");
+          if (userActionsUnavailable) {
+            message.warning("平台服务暂不可达，当前无法批量导入用户");
             return false;
           }
 
-          const failedRows: number[] = [];
-          for (let index = 0; index < payloads.length; index += 1) {
-            const payload = payloads[index];
-            try {
-              await createUser(payload);
-            } catch {
-              failedRows.push(index + 1);
-            }
+          let payloads: BatchImportUserPayload[];
+          try {
+            payloads = parseBatchImportRows(values.rows);
+          } catch (error) {
+            message.warning(
+              error instanceof Error ? error.message : "导入内容格式非法",
+            );
+            return false;
           }
 
-          if (failedRows.length > 0) {
-            message.warning(`部分导入失败，失败行号：${failedRows.join("、")}`);
-          } else {
-            message.success(`批量导入成功，共 ${payloads.length} 条`);
+          try {
+            const result = await batchImportMutation.mutateAsync(payloads);
+            message.success(`批量导入成功，共 ${result.created_count} 条`);
+          } catch (error) {
+            message.error(
+              getRequestErrorDescription(error, "批量导入用户失败"),
+            );
+            return false;
           }
 
           setBatchVisible(false);
@@ -508,7 +632,7 @@ export function UserListPage() {
         }
         open={Boolean(resetTarget)}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setResetTarget(null),
         }}
         onOpenChange={(open) => {
@@ -516,16 +640,17 @@ export function UserListPage() {
             setResetTarget(null);
           }
         }}
-        initialValues={{
-          new_password: "Change@2026",
-        }}
         submitter={{
           submitButtonProps: {
             loading: resetPasswordMutation.isPending,
+            disabled: userActionsUnavailable,
           },
         }}
         onFinish={async (values) => {
-          if (!resetTarget) {
+          if (!resetTarget || userActionsUnavailable) {
+            if (userActionsUnavailable) {
+              message.warning("平台服务暂不可达，当前无法重置密码");
+            }
             return false;
           }
 

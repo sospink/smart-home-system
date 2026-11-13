@@ -1,6 +1,8 @@
 import React from 'react';
-import {Renderer, RendererProps} from 'amis';
+import {Renderer, RendererProps, resolveVariableAndFilter} from 'amis';
 import {BasicEditor, RendererEditor} from 'amis-editor';
+
+import {request} from '../api';
 
 interface SmartHomeRendererProps extends RendererProps {
   type: string;
@@ -29,13 +31,146 @@ interface SmartHomeWidgetMeta {
   scaffold: Record<string, any>;
 }
 
+interface SmartHomeRuntimeSnapshot {
+  status?: string;
+  snapshot_fresh?: boolean;
+  online_metric_label?: string;
+  online_metric_level?: string;
+  alert_metric_label?: string;
+  alert_metric_level?: string;
+  snapshot_exception_count?: number;
+  snapshot_exception_trend?: string;
+  online_controllable_count?: number;
+  real_entity_trend?: string;
+  real_power_value?: number;
+  real_power_unit?: string;
+  real_power_trend?: string;
+  trend_values?: Array<{label: string; value: number | string; width?: number}>;
+  trend_items?: string[];
+  room_items?: string[];
+  alert_items?: string[];
+  scene_actions?: string[];
+}
+
+interface SmartHomeRendererState {
+  runtime: SmartHomeRuntimeSnapshot | null;
+  runtimeError: string;
+  runtimeLoading: boolean;
+}
+
+interface RuntimeSubscriptionState {
+  runtime: SmartHomeRuntimeSnapshot | null;
+  error: string;
+  loading: boolean;
+}
+
+const runtimeBindingURL = '/api/amis/runtime/dashboard';
+const runtimeSubscribers = new Set<(state: RuntimeSubscriptionState) => void>();
+let runtimeSnapshot: SmartHomeRuntimeSnapshot | null = null;
+let runtimeError = '';
+let runtimeLoading = false;
+let runtimeRequest: Promise<void> | null = null;
+let runtimeInitialRefreshTimer: number | null = null;
+let runtimeRefreshTimer: number | null = null;
+
+function publishRuntimeState() {
+  const state = {
+    runtime: runtimeSnapshot,
+    error: runtimeError,
+    loading: runtimeLoading
+  };
+  runtimeSubscribers.forEach(listener => listener(state));
+}
+
+async function refreshRuntimeSnapshot() {
+  if (runtimeRequest) {
+    return runtimeRequest;
+  }
+
+  runtimeLoading = runtimeSnapshot === null;
+  runtimeError = '';
+  publishRuntimeState();
+  runtimeRequest = request<{runtime: SmartHomeRuntimeSnapshot}>(
+    '/runtime/dashboard',
+    {method: 'get'}
+  )
+    .then(result => {
+      runtimeSnapshot = result.runtime || null;
+      runtimeError = '';
+    })
+    .catch(reason => {
+      runtimeError =
+        reason instanceof Error
+          ? reason.message
+          : '真实运行数据加载失败，请检查平台服务后重试';
+    })
+    .finally(() => {
+      runtimeLoading = false;
+      runtimeRequest = null;
+      publishRuntimeState();
+    });
+
+  return runtimeRequest;
+}
+
+function scheduleInitialRuntimeRefresh() {
+  if (
+    runtimeSnapshot !== null ||
+    runtimeRequest !== null ||
+    runtimeInitialRefreshTimer !== null
+  ) {
+    return;
+  }
+
+  // 默认画布的父级 Service 会先加载运行数据，短暂延迟只用于独立组件的兜底读取。
+  runtimeInitialRefreshTimer = window.setTimeout(() => {
+    runtimeInitialRefreshTimer = null;
+    if (runtimeSubscribers.size > 0) {
+      void refreshRuntimeSnapshot();
+    }
+  }, 100);
+}
+
+function subscribeRuntimeSnapshot(
+  listener: (state: RuntimeSubscriptionState) => void
+) {
+  runtimeSubscribers.add(listener);
+  listener({
+    runtime: runtimeSnapshot,
+    error: runtimeError,
+    loading: runtimeLoading
+  });
+  scheduleInitialRuntimeRefresh();
+
+  if (runtimeRefreshTimer === null) {
+    runtimeRefreshTimer = window.setInterval(() => {
+      void refreshRuntimeSnapshot();
+    }, 10000);
+  }
+
+  return () => {
+    runtimeSubscribers.delete(listener);
+    if (runtimeSubscribers.size === 0 && runtimeRefreshTimer !== null) {
+      window.clearInterval(runtimeRefreshTimer);
+      runtimeRefreshTimer = null;
+    }
+    if (
+      runtimeSubscribers.size === 0 &&
+      runtimeInitialRefreshTimer !== null
+    ) {
+      window.clearTimeout(runtimeInitialRefreshTimer);
+      runtimeInitialRefreshTimer = null;
+    }
+  };
+}
+
 const smartHomeWidgets: SmartHomeWidgetMeta[] = [
   {
     type: 'smart-device-stat',
     name: '设备统计',
     scene: '智能家居',
     description: '展示在线设备、告警数和总体状态。',
-    scaffold: {type: 'smart-device-stat', title: '在线设备', value: 128, unit: '台', trend: '+12%'}
+    scaffold: {type: 'smart-device-stat', title: '在线设备', value: 0, unit: '台', trend: '待绑定数据源'}
   },
   {
     type: 'smart-environment-chart',
@@ -45,12 +180,7 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
     scaffold: {
       type: 'smart-environment-chart',
       title: '环境曲线',
-      values: [
-        {label: '08:00', value: 21},
-        {label: '10:00', value: 22},
-        {label: '12:00', value: 24},
-        {label: '14:00', value: 23}
-      ]
+      values: []
     }
   },
   {
@@ -58,70 +188,70 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
     name: '灯光控制',
     scene: '智能照明',
     description: '展示房间灯光开关、亮度与色温状态。',
-    scaffold: {type: 'smart-light-control', title: '客厅灯光', roomName: '客厅', status: '已开启', apiBinding: '/api/v1/devices/lighting/living-room'}
+    scaffold: {type: 'smart-light-control', title: '灯光控制', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-curtain-control',
     name: '窗帘控制',
     scene: '场景联动',
     description: '展示窗帘开合度与预设位控制。',
-    scaffold: {type: 'smart-curtain-control', title: '阳台窗帘', roomName: '阳台', status: '75%', apiBinding: '/api/v1/devices/curtain/balcony'}
+    scaffold: {type: 'smart-curtain-control', title: '窗帘控制', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-climate-control',
     name: '环境调节',
     scene: '环境调节',
     description: '展示空调模式、温度与风速控制状态。',
-    scaffold: {type: 'smart-climate-control', title: '中央空调', roomName: '客厅', status: '制冷 24°C', apiBinding: '/api/v1/devices/climate/living-room'}
+    scaffold: {type: 'smart-climate-control', title: '环境调节', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-sensor-status',
     name: '传感器状态',
     scene: '环境监测',
     description: '展示温湿度、烟雾、人体感应等环境感知结果。',
-    scaffold: {type: 'smart-sensor-status', title: '环境传感器', roomName: '主卧', status: '空气质量良好', apiBinding: '/api/v1/data/analytics'}
+    scaffold: {type: 'smart-sensor-status', title: '传感器状态', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-door-lock',
     name: '门锁状态',
     scene: '安防监控',
     description: '展示门锁状态、远程开锁与电量信息。',
-    scaffold: {type: 'smart-door-lock', title: '入户门锁', roomName: '玄关', status: '已上锁', apiBinding: '/api/v1/devices/door-lock/entry'}
+    scaffold: {type: 'smart-door-lock', title: '门锁状态', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-camera-feed',
     name: '摄像头卡片',
     scene: '安防监控',
     description: '展示摄像头在线状态、回放与快照信息。',
-    scaffold: {type: 'smart-camera-feed', title: '安防摄像头', roomName: '庭院', status: '在线', apiBinding: '/api/v1/devices/cameras/front-yard'}
+    scaffold: {type: 'smart-camera-feed', title: '摄像头卡片', roomName: '未配置', status: '待绑定'}
   },
   {
     type: 'smart-alert-list',
     name: '告警列表',
     scene: '安防中心',
     description: '展示异常事件和告警清单。',
-    scaffold: {type: 'smart-alert-list', title: '告警列表', items: ['门磁异常', '烟雾预警', '设备离线']}
+    scaffold: {type: 'smart-alert-list', title: '告警列表', items: []}
   },
   {
     type: 'smart-scene-action',
     name: '场景联动',
     scene: '场景联动',
     description: '展示回家、离家、影院等场景按钮。',
-    scaffold: {type: 'smart-scene-action', title: '场景联动', actions: ['回家模式', '离家模式', '影院模式']}
+    scaffold: {type: 'smart-scene-action', title: '场景联动', actions: []}
   },
   {
     type: 'smart-device-grid',
     name: '设备网格',
     scene: '全屋控制',
     description: '展示房间内常用设备集合。',
-    scaffold: {type: 'smart-device-grid', title: '设备网格', items: ['灯光', '空调', '窗帘', '音响']}
+    scaffold: {type: 'smart-device-grid', title: '设备网格', items: []}
   },
   {
     type: 'smart-energy-gauge',
     name: '能源负载',
     scene: '能源中心',
     description: '展示当前能耗占比与峰值负载。',
-    scaffold: {type: 'smart-energy-gauge', title: '能源负载', value: 68, unit: '%'}
+    scaffold: {type: 'smart-energy-gauge', title: '能源负载', value: 0, unit: '%'}
   },
   {
     type: 'smart-dashboard-hero',
@@ -132,8 +262,8 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
       type: 'smart-dashboard-hero',
       title: '全屋运行概览',
       subtitle: '设备、环境、能耗与安防状态统一监测',
-      status: '运行稳定',
-      syncText: '最近同步 1 分钟前'
+      status: '待绑定',
+      syncText: '等待运行数据'
     }
   },
   {
@@ -144,9 +274,9 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
     scaffold: {
       type: 'smart-dashboard-metric-card',
       label: '在线设备',
-      value: 128,
+      value: 0,
       unit: '台',
-      trend: '较昨日 +12%',
+      trend: '待绑定数据源',
       desktopSpan: 3,
       level: 'success'
     }
@@ -160,15 +290,9 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
       type: 'smart-dashboard-trend-panel',
       title: '室内环境与能耗走势',
       subtitle: '环境趋势',
-      apiBinding: '/api/v1/data/analytics',
       desktopSpan: 7,
-      values: [
-        {label: '08:00', value: '21°C', width: 58},
-        {label: '10:00', value: '22°C', width: 66},
-        {label: '12:00', value: '24°C', width: 88},
-        {label: '14:00', value: '23°C', width: 76}
-      ],
-      items: ['PM2.5|18|优', '湿度|46%|舒适', '负载|68%|平稳']
+      values: [],
+      items: []
     }
   },
   {
@@ -180,14 +304,8 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
       type: 'smart-dashboard-room-panel',
       title: '重点空间运行状态',
       subtitle: '房间状态',
-      apiBinding: '/api/v1/devices',
       desktopSpan: 5,
-      items: [
-        '客厅|灯光开启 · 空调制冷 24°C|正常',
-        '主卧|空气质量良好 · 窗帘 75%|舒适',
-        '玄关|门锁已上锁 · 门磁在线|安全',
-        '庭院|摄像头在线 · 夜间巡航开启|在线'
-      ]
+      items: []
     }
   },
   {
@@ -199,9 +317,8 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
       type: 'smart-dashboard-alert-panel',
       title: '事件与风险',
       subtitle: '安防告警',
-      apiBinding: '/api/v1/data/query',
       desktopSpan: 6,
-      items: ['高|门磁异常|玄关 · 待确认', '中|烟雾预警|厨房 · 已通知', '低|设备离线|阳台传感器 · 2 分钟']
+      items: []
     }
   },
   {
@@ -213,14 +330,16 @@ const smartHomeWidgets: SmartHomeWidgetMeta[] = [
       type: 'smart-dashboard-scene-panel',
       title: '自动化概览',
       subtitle: '场景联动',
-      apiBinding: '/api/v1/data/visualization',
       desktopSpan: 6,
-      actions: [
-        '回家模式|灯光、空调、窗帘联动就绪',
-        '离家模式|安防布防与节能策略已启用',
-        '影院模式|客厅灯光降至 30%，窗帘闭合'
-      ]
+      actions: []
     }
+  }
+];
+
+const smartHomeDataSourceOptions = [
+  {
+    label: '真实运行数据（当前工作空间）',
+    value: runtimeBindingURL
   }
 ];
 
@@ -272,11 +391,158 @@ function renderList(items?: Array<string | Record<string, any>>) {
   );
 }
 
-class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
+function renderDashboardEmpty(message: string) {
+  return <div className="smart-dashboard-empty">{message}</div>;
+}
+
+class SmartHomeRenderer extends React.Component<
+  SmartHomeRendererProps,
+  SmartHomeRendererState
+> {
+  state: SmartHomeRendererState = {
+    runtime: null,
+    runtimeError: '',
+    runtimeLoading: false
+  };
+
+  private unsubscribeRuntime: (() => void) | null = null;
+
+  componentDidMount() {
+    this.syncRuntimeSubscription();
+  }
+
+  componentDidUpdate(previousProps: SmartHomeRendererProps) {
+    const previousBinding = this.getRawSchemaProp(previousProps, 'apiBinding');
+    const currentBinding = this.getRawSchemaProp(this.props, 'apiBinding');
+    const previousParentRuntime = Boolean((previousProps.data as any)?.runtime);
+    const currentParentRuntime = Boolean((this.props.data as any)?.runtime);
+    if (
+      previousBinding !== currentBinding ||
+      previousParentRuntime !== currentParentRuntime
+    ) {
+      this.syncRuntimeSubscription();
+    }
+  }
+
+  componentWillUnmount() {
+    this.unsubscribeRuntime?.();
+  }
+
+  getRawSchemaProp(props: SmartHomeRendererProps, key: string) {
+    const schema = (props as any).$schema || {};
+    return (props as any)[key] ?? schema[key];
+  }
+
+  getRuntimeBinding() {
+    return String(this.getRawSchemaProp(this.props, 'apiBinding') || '').trim();
+  }
+
+  usesParentRuntimeBinding() {
+    return [
+      'status',
+      'syncText',
+      'value',
+      'unit',
+      'trend',
+      'values',
+      'items',
+      'actions'
+    ].some(key => {
+      const value = this.getRawSchemaProp(this.props, key);
+      return typeof value === 'string' && value.includes('${runtime.');
+    });
+  }
+
+  getBoundRuntime() {
+    const parentRuntime = (this.props.data as any)?.runtime;
+    if (parentRuntime && typeof parentRuntime === 'object') {
+      return parentRuntime as SmartHomeRuntimeSnapshot;
+    }
+    return this.state.runtime;
+  }
+
+  syncRuntimeSubscription() {
+    this.unsubscribeRuntime?.();
+    this.unsubscribeRuntime = null;
+
+    if (
+      this.getRuntimeBinding() !== runtimeBindingURL ||
+      (this.props.data as any)?.runtime ||
+      this.usesParentRuntimeBinding()
+    ) {
+      return;
+    }
+
+    this.unsubscribeRuntime = subscribeRuntimeSnapshot(nextState => {
+      this.setState({
+        runtime: nextState.runtime,
+        runtimeError: nextState.error,
+        runtimeLoading: nextState.loading
+      });
+    });
+  }
+
+  getBoundSchemaProp(key: string) {
+    if (this.getRuntimeBinding() !== runtimeBindingURL) {
+      return undefined;
+    }
+
+    const runtime = this.getBoundRuntime();
+    if (!runtime) {
+      return undefined;
+    }
+
+    switch (this.props.type) {
+      case 'smart-device-stat':
+      case 'smart-dashboard-metric-card':
+        return {
+          value: runtime.online_controllable_count,
+          unit: '台',
+          trend: runtime.real_entity_trend,
+          status: runtime.status
+        }[key];
+      case 'smart-environment-chart':
+      case 'smart-dashboard-trend-panel':
+        return {
+          values: runtime.trend_values,
+          items: runtime.trend_items
+        }[key];
+      case 'smart-alert-list':
+      case 'smart-dashboard-alert-panel':
+        return key === 'items' ? runtime.alert_items : undefined;
+      case 'smart-scene-action':
+      case 'smart-dashboard-scene-panel':
+        return key === 'actions' ? runtime.scene_actions : undefined;
+      case 'smart-device-grid':
+      case 'smart-dashboard-room-panel':
+        return key === 'items' ? runtime.room_items : undefined;
+      case 'smart-energy-gauge':
+        return {
+          value: runtime.real_power_value,
+          unit: runtime.real_power_unit,
+          trend: runtime.real_power_trend
+        }[key];
+      case 'smart-dashboard-hero':
+        return key === 'status' ? runtime.status : undefined;
+      default:
+        return {
+          status: runtime.status,
+          trend: runtime.real_entity_trend,
+          roomName: 'Home Assistant'
+        }[key];
+    }
+  }
+
   getSchemaProp<T = any>(key: string, fallback?: T): T {
     const props = this.props as any;
     const schema = props.$schema || {};
-    const value = props[key] ?? schema[key];
+    const boundValue = this.getBoundSchemaProp(key);
+    const value = boundValue ?? props[key] ?? schema[key];
+    if (typeof value === 'string' && value.includes('${')) {
+      const resolved = resolveVariableAndFilter(value, props.data || {}, '| raw');
+      return (resolved ?? fallback) as T;
+    }
+
     return (value ?? fallback) as T;
   }
 
@@ -287,6 +553,11 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
     }
 
     return String(value);
+  }
+
+  getArrayProp<T>(key: string): T[] {
+    const value = this.getSchemaProp<unknown>(key, []);
+    return Array.isArray(value) ? (value as T[]) : [];
   }
 
   getDashboardSpan(defaultSpan: number) {
@@ -300,6 +571,10 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
   }
 
   renderDashboardHero() {
+    const runtime = this.getBoundRuntime();
+    const freshnessClass = runtime && runtime.snapshot_fresh === false
+      ? ' smart-dashboard__hero-status--historical'
+      : '';
     return (
       <header className="smart-dashboard__hero">
         <div className="smart-dashboard__hero-main">
@@ -307,10 +582,10 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
           <h1>{this.getTextProp('title', '全屋运行概览')}</h1>
           <p>{this.getTextProp('subtitle', '设备、环境、能耗与安防状态统一监测')}</p>
         </div>
-        <div className="smart-dashboard__hero-status">
+        <div className={`smart-dashboard__hero-status${freshnessClass}`}>
           <span className="smart-dashboard__status-dot" />
-          <strong>{this.getTextProp('status', '运行稳定')}</strong>
-          <small>{this.getTextProp('syncText', '最近同步 1 分钟前')}</small>
+          <strong>{this.getTextProp('status', '等待状态快照')}</strong>
+          <small>{this.getTextProp('syncText', '等待最近同步数据')}</small>
         </div>
       </header>
     );
@@ -325,7 +600,9 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
         ? ' smart-dashboard-warning'
         : level === 'success'
           ? ' smart-dashboard-positive'
-          : '';
+          : level === 'muted'
+            ? ' smart-dashboard-muted'
+            : '';
 
     return (
       <article className={`smart-dashboard-card smart-dashboard-card--metric${this.getDashboardSpanClass(3)}`}>
@@ -348,18 +625,17 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
           <span className="smart-dashboard__eyebrow">{this.getTextProp('subtitle', '数据概览')}</span>
           <h2>{this.getTextProp('title', '运行状态')}</h2>
         </div>
-        {this.getTextProp('apiBinding', '') ? <span className="smart-dashboard-chip">只读接口 {this.getTextProp('apiBinding', '')}</span> : null}
       </div>
     );
   }
 
   renderDashboardTrend() {
-    const values = this.getSchemaProp<Array<{label: string; value: number | string; width?: number}>>('values', []);
-    const items = this.getSchemaProp<Array<string | Record<string, any>>>('items', []);
+    const values = this.getArrayProp<{label: string; value: number | string; width?: number}>('values');
+    const items = this.getArrayProp<string | Record<string, any>>('items');
     return (
       <article className={`smart-dashboard-panel smart-dashboard-panel--trend${this.getDashboardSpanClass(7)}`}>
         {this.renderPanelHeader()}
-        <div className="smart-dashboard-trend">
+        {values.length > 0 ? <div className="smart-dashboard-trend">
           {values.map((item, index) => (
             <div className="smart-dashboard-trend__row" key={`${item.label}-${index}`}>
               <span>{item.label}</span>
@@ -367,8 +643,8 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
               <em>{item.value}</em>
             </div>
           ))}
-        </div>
-        <div className="smart-dashboard-mini-grid">
+        </div> : renderDashboardEmpty('暂无真实遥测趋势')}
+        {items.length > 0 ? <div className="smart-dashboard-mini-grid">
           {items.map(item => {
             const [label, value, status] = splitTuple(item, 3);
             return (
@@ -379,17 +655,17 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
               </div>
             );
           })}
-        </div>
+        </div> : null}
       </article>
     );
   }
 
   renderDashboardRooms() {
-    const items = this.getSchemaProp<Array<string | Record<string, any>>>('items', []);
+    const items = this.getArrayProp<string | Record<string, any>>('items');
     return (
       <article className={`smart-dashboard-panel smart-dashboard-panel--rooms${this.getDashboardSpanClass(5)}`}>
         {this.renderPanelHeader()}
-        <div className="smart-dashboard-room-list">
+        {items.length > 0 ? <div className="smart-dashboard-room-list">
           {items.map(item => {
             const [room, summary, status] = splitTuple(item, 3);
             return (
@@ -400,17 +676,21 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
               </div>
             );
           })}
-        </div>
+        </div> : renderDashboardEmpty('暂无真实接入空间')}
       </article>
     );
   }
 
   renderDashboardAlerts() {
-    const items = this.getSchemaProp<Array<string | Record<string, any>>>('items', []);
+    const items = this.getArrayProp<string | Record<string, any>>('items');
+    const runtime = this.getBoundRuntime();
+    const emptyMessage = runtime && runtime.snapshot_fresh === false
+      ? '历史快照未记录异常，当前告警未知'
+      : '当前无真实接入异常';
     return (
       <article className={`smart-dashboard-panel${this.getDashboardSpanClass(6)}`}>
         {this.renderPanelHeader()}
-        <div className="smart-dashboard-alert-list">
+        {items.length > 0 ? <div className="smart-dashboard-alert-list">
           {items.map(item => {
             const [level, title, detail] = splitTuple(item, 3);
             const dotClass = level === '高' ? ' smart-dashboard-alert-dot--high' : level === '低' ? ' smart-dashboard-alert-dot--muted' : '';
@@ -422,17 +702,17 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
               </div>
             );
           })}
-        </div>
+        </div> : renderDashboardEmpty(emptyMessage)}
       </article>
     );
   }
 
   renderDashboardScenes() {
-    const actions = this.getSchemaProp<Array<string | Record<string, any>>>('actions', []);
+    const actions = this.getArrayProp<string | Record<string, any>>('actions');
     return (
       <article className={`smart-dashboard-panel${this.getDashboardSpanClass(6)}`}>
         {this.renderPanelHeader()}
-        <div className="smart-dashboard-scene-list">
+        {actions.length > 0 ? <div className="smart-dashboard-scene-list">
           {actions.map(action => {
             const [title, detail] = splitTuple(action, 2);
             return (
@@ -442,7 +722,7 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
               </div>
             );
           })}
-        </div>
+        </div> : renderDashboardEmpty('暂无场景执行记录')}
       </article>
     );
   }
@@ -475,7 +755,14 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
     }
 
     if (meta.type === 'smart-environment-chart') {
-      const values = this.props.values || [];
+      const values = this.getArrayProp<{
+        label: string;
+        value: number | string;
+        width?: number;
+      }>('values');
+      if (values.length === 0) {
+        return <span style={{color: '#98a2b3'}}>暂无数据</span>;
+      }
       return (
         <div style={{display: 'grid', gap: 8}}>
           {values.map(item => {
@@ -506,35 +793,40 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
     }
 
     if (meta.type === 'smart-alert-list') {
-      return renderList(this.props.items);
+      return renderList(this.getArrayProp('items'));
     }
 
     if (meta.type === 'smart-scene-action') {
-      return renderList(this.props.actions);
+      return renderList(this.getArrayProp('actions'));
     }
 
     if (meta.type === 'smart-device-grid') {
-      return renderList(this.props.items);
+      return renderList(this.getArrayProp('items'));
     }
+
+    const value = this.getSchemaProp<string | number>(
+      'value',
+      this.getSchemaProp<string | number>('status', '--')
+    );
+    const unit = this.getTextProp('unit', '');
+    const trend = this.getTextProp('trend', '');
+    const roomName = this.getTextProp('roomName', '');
 
     return (
       <div style={{display: 'grid', gap: 12}}>
         <div style={{display: 'flex', alignItems: 'baseline', gap: 8}}>
           <span style={{fontSize: 28, fontWeight: 700, color: '#111827'}}>
-            {this.props.value ?? this.props.status ?? '--'}
+            {value}
           </span>
-          {this.props.unit ? (
-            <span style={{fontSize: 14, color: '#6b7280'}}>{this.props.unit}</span>
+          {unit ? (
+            <span style={{fontSize: 14, color: '#6b7280'}}>{unit}</span>
           ) : null}
-          {this.props.trend ? (
-            <span style={{fontSize: 12, color: '#16a34a'}}>{this.props.trend}</span>
+          {trend ? (
+            <span style={{fontSize: 12, color: '#16a34a'}}>{trend}</span>
           ) : null}
         </div>
-        {this.props.roomName ? (
-          <div style={{fontSize: 13, color: '#475467'}}>部署空间：{this.props.roomName}</div>
-        ) : null}
-        {this.props.apiBinding ? (
-          <div style={{fontSize: 12, color: '#2563eb'}}>接口绑定：{this.props.apiBinding}</div>
+        {roomName ? (
+          <div style={{fontSize: 13, color: '#475467'}}>部署空间：{roomName}</div>
         ) : null}
       </div>
     );
@@ -542,6 +834,9 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
 
   render() {
     const meta = getWidgetMeta(this.props.type);
+    const showRuntimeFeedback =
+      this.getRuntimeBinding() === runtimeBindingURL &&
+      !(this.props.data as any)?.runtime;
 
     if (meta.type.startsWith('smart-dashboard-')) {
       return this.renderBody();
@@ -566,6 +861,16 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
           </div>
           <span style={{fontSize: 12, color: '#6b7280'}}>{meta.description}</span>
         </div>
+        {showRuntimeFeedback && this.state.runtimeLoading ? (
+          <div style={{marginBottom: 10, color: '#667085', fontSize: 12}}>
+            正在加载真实运行数据...
+          </div>
+        ) : null}
+        {showRuntimeFeedback && this.state.runtimeError ? (
+          <div style={{marginBottom: 10, color: '#b42318', fontSize: 12}}>
+            {this.state.runtimeError}
+          </div>
+        ) : null}
         {this.renderBody()}
       </div>
     );
@@ -574,7 +879,7 @@ class SmartHomeRenderer extends React.Component<SmartHomeRendererProps> {
 
 function registerSmartHomeRenderer(widget: SmartHomeWidgetMeta) {
   @Renderer({
-    test: new RegExp(`\\b${widget.type}\\b`),
+    type: widget.type,
     name: widget.type
   })
   class SmartHomeTypedRenderer extends SmartHomeRenderer {}
@@ -632,7 +937,15 @@ function createSettingsSchema(widget: SmartHomeWidgetMeta) {
                   {label: '弱化', value: 'muted'}
                 ]
               },
-              {name: 'apiBinding', label: '接口绑定', type: 'text'}
+              {
+                name: 'apiBinding',
+                label: '数据源绑定',
+                type: 'select',
+                searchable: true,
+                clearable: true,
+                options: smartHomeDataSourceOptions,
+                description: '绑定后读取当前工作空间真实设备、遥测和场景数据；其它接口请使用 Amis 原生数据组件配置。'
+              }
             ]
           },
           {
@@ -680,7 +993,7 @@ function registerSmartHomeEditor(widget: SmartHomeWidgetMeta) {
     previewSchema: widget.scaffold
   })
   class SmartHomeEditor extends BasicEditor {
-    tipName = '智能家居组件';
+    tipName = widget.name;
     settingsSchema = createSettingsSchema(widget);
   }
 

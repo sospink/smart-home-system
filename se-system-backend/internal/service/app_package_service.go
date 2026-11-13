@@ -11,12 +11,14 @@ import (
 
 	"smart-home-system/se-system-backend/internal/model"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 // AppPackageService 负责应用打包相关业务逻辑。
 type AppPackageService struct {
-	db *gorm.DB
+	db    *gorm.DB
+	redis *redis.Client
 }
 
 // AppPackageListQuery 描述应用打包记录查询参数。
@@ -40,6 +42,7 @@ type AppPackageInput struct {
 // AppPackageItem 描述打包页表格需要展示的记录项。
 type AppPackageItem struct {
 	ID            uint    `json:"id"`
+	TenantCode    string  `json:"tenant_code"`
 	ProjectID     uint    `json:"project_id"`
 	ProjectName   string  `json:"project_name"`
 	PackageCode   string  `json:"package_code"`
@@ -82,8 +85,8 @@ type packageManifest struct {
 }
 
 // NewAppPackageService 负责创建应用打包服务。
-func NewAppPackageService(db *gorm.DB) *AppPackageService {
-	return &AppPackageService{db: db}
+func NewAppPackageService(db *gorm.DB, redisClient *redis.Client) *AppPackageService {
+	return &AppPackageService{db: db, redis: redisClient}
 }
 
 // ListPackages 负责返回应用打包记录分页结果。
@@ -93,11 +96,22 @@ func (s *AppPackageService) ListPackages(
 ) (*AppPackageListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
+	if query.ProjectID > 0 {
+		if err := ensureProjectInTenant(ctx, s.db, tenantCode, query.ProjectID); err != nil {
+			return nil, err
+		}
+	}
 
 	dbQuery := s.db.WithContext(ctx).
 		Model(&model.AppPackage{}).
 		Preload("Project").
-		Preload("Version")
+		Preload("Version").
+		Where("tenant_code = ?", tenantCode)
 
 	if query.ProjectID > 0 {
 		dbQuery = dbQuery.Where("project_id = ?", query.ProjectID)
@@ -156,23 +170,30 @@ func (s *AppPackageService) CreatePackage(
 	}
 
 	var createdPackage model.AppPackage
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	createdBy, err := resolveAppOperatorName(ctx, s.db, tenantCode, input.CreatedBy)
+	if err != nil {
+		return nil, err
+	}
+
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var project model.AppProject
-		if err := tx.Where("id = ?", input.ProjectID).First(&project).Error; err != nil {
+		if err := tx.Where("id = ? AND tenant_code = ?", input.ProjectID, tenantCode).First(&project).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
-				return fmt.Errorf("应用项目不存在")
+				return newAccessError("当前工作空间下未找到目标应用项目")
 			}
 
 			return fmt.Errorf("查询应用项目失败: %w", err)
 		}
 
 		sourceVersion := strings.TrimSpace(project.LatestVersion)
-		var versionID *uint
-		var versionName *string
+		var version model.AppProjectVersion
 		if input.VersionID != nil && *input.VersionID > 0 {
-			var version model.AppProjectVersion
 			if err := tx.
-				Where("id = ? AND project_id = ?", *input.VersionID, input.ProjectID).
+				Where("id = ? AND tenant_code = ? AND project_id = ?", *input.VersionID, tenantCode, input.ProjectID).
 				First(&version).Error; err != nil {
 				if err == gorm.ErrRecordNotFound {
 					return fmt.Errorf("所选应用版本不存在")
@@ -182,8 +203,18 @@ func (s *AppPackageService) CreatePackage(
 			}
 
 			sourceVersion = version.VersionCode
-			versionID = &version.ID
-			versionName = &version.VersionName
+		} else if err := tx.
+			Where("tenant_code = ? AND project_id = ? AND version_code = ?", tenantCode, input.ProjectID, sourceVersion).
+			First(&version).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return fmt.Errorf("当前项目缺少可打包的版本快照，请先创建应用版本")
+			}
+
+			return fmt.Errorf("查询当前应用版本失败: %w", err)
+		}
+
+		if err := ensureVersionSnapshotHasSchema(version); err != nil {
+			return err
 		}
 
 		targetType := normalizePackageTargetType(input.TargetType)
@@ -191,11 +222,11 @@ func (s *AppPackageService) CreatePackage(
 		packageName := fmt.Sprintf("%s-%s-%s", project.ProjectCode, sourceVersion, strings.ToLower(targetType))
 		artifactName := packageName + ".zip"
 		artifactURL := fmt.Sprintf("/api/v1/packages/%s/download", packageCode)
-		previewURL := fmt.Sprintf("https://preview.smart-home.local/%s/%s", project.ProjectCode, sourceVersion)
 
 		createdPackage = model.AppPackage{
+			TenantCode:    tenantCode,
 			ProjectID:     project.ID,
-			VersionID:     versionID,
+			VersionID:     &version.ID,
 			PackageCode:   packageCode,
 			PackageName:   packageName,
 			SourceVersion: sourceVersion,
@@ -203,11 +234,11 @@ func (s *AppPackageService) CreatePackage(
 			Status:        "success",
 			ArtifactName:  artifactName,
 			ArtifactURL:   artifactURL,
-			PreviewURL:    previewURL,
-			QRContent:     previewURL,
+			PreviewURL:    "",
+			QRContent:     "",
 			TriggerType:   "manual",
-			CreatedBy:     normalizeProjectOwner(input.CreatedBy),
-			Summary:       buildPackageSummary(project.Name, targetType, sourceVersion, input.Summary, versionName),
+			CreatedBy:     createdBy,
+			Summary:       buildPackageSummary(project.Name, targetType, sourceVersion, input.Summary, &version.VersionName),
 		}
 
 		if err := tx.Create(&createdPackage).Error; err != nil {
@@ -223,7 +254,7 @@ func (s *AppPackageService) CreatePackage(
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
 		Preload("Version").
-		Where("id = ?", createdPackage.ID).
+		Where("id = ? AND tenant_code = ?", createdPackage.ID, tenantCode).
 		First(&createdPackage).Error; err != nil {
 		return nil, fmt.Errorf("查询最新打包记录失败: %w", err)
 	}
@@ -237,17 +268,25 @@ func (s *AppPackageService) DownloadPackage(
 	ctx context.Context,
 	packageCode string,
 ) ([]byte, string, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, "", err
+	}
+
 	var appPackage model.AppPackage
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
 		Preload("Version").
-		Where("package_code = ?", strings.TrimSpace(packageCode)).
+		Where("tenant_code = ? AND package_code = ?", tenantCode, strings.TrimSpace(packageCode)).
 		First(&appPackage).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return nil, "", fmt.Errorf("打包记录不存在")
 		}
 
 		return nil, "", fmt.Errorf("查询打包记录失败: %w", err)
+	}
+	if appPackage.Status != "success" {
+		return nil, "", fmt.Errorf("当前打包记录尚未成功，不能下载产物")
 	}
 
 	manifest, err := s.buildPackageManifest(appPackage)
@@ -262,7 +301,7 @@ func (s *AppPackageService) DownloadPackage(
 
 	if err := s.db.WithContext(ctx).
 		Model(&model.AppPackage{}).
-		Where("id = ?", appPackage.ID).
+		Where("id = ? AND tenant_code = ?", appPackage.ID, tenantCode).
 		UpdateColumn("download_count", gorm.Expr("download_count + ?", 1)).
 		Error; err != nil {
 		return nil, "", fmt.Errorf("更新下载次数失败: %w", err)
@@ -371,6 +410,7 @@ func writePackageFile(zipWriter *zip.Writer, fileName string, content []byte) er
 func toAppPackageItem(appPackage model.AppPackage) AppPackageItem {
 	item := AppPackageItem{
 		ID:            appPackage.ID,
+		TenantCode:    appPackage.TenantCode,
 		ProjectID:     appPackage.ProjectID,
 		ProjectName:   appPackage.Project.Name,
 		PackageCode:   appPackage.PackageCode,

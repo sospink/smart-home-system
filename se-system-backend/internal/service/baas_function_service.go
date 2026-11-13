@@ -20,6 +20,7 @@ import (
 const (
 	baasFunctionMaxTimeoutSeconds = 60
 	baasFunctionSourceMaxBytes    = 128 * 1024
+	baasFunctionOutputMaxBytes    = 32 * 1024
 )
 
 // BaaSFunctionService 负责云函数的管理与执行。
@@ -376,7 +377,9 @@ func (s *BaaSFunctionService) RunFunction(
 	duration := time.Since(startedAt).Milliseconds()
 
 	function.LastRunDurationMS = duration
-	function.LastRunAt = time.Now()
+	// 最近执行时间只在实际运行后写入，避免新建函数在 MySQL strict 模式下写入零时间。
+	executedAt := time.Now()
+	function.LastRunAt = &executedAt
 	function.LastRunLog = logOutput
 	function.LastRunOutput = output
 	if err != nil {
@@ -447,6 +450,9 @@ func (s *BaaSFunctionService) buildFunctionModel(
 	}
 	if len([]byte(sourceCode)) > baasFunctionSourceMaxBytes {
 		return nil, fmt.Errorf("云函数源码不能超过 %d KB", baasFunctionSourceMaxBytes/1024)
+	}
+	if err := validateCloudFunctionSource(runtimeValue, sourceCode); err != nil {
+		return nil, err
 	}
 
 	functionCode := normalizeFunctionCode(input.FunctionCode)
@@ -540,7 +546,13 @@ async function main() {
     throw new Error("缺少可执行的 handler 函数");
   }
 
-  const result = await handler(payload);
+  const context = {
+    requestId: payload.requestId || payload?.request?.headers?.["x-request-id"] || "local-function-run",
+    triggerType: %q,
+    functionCode: %q,
+  };
+
+  const result = await handler(payload, context);
   process.stdout.write(JSON.stringify(result ?? {}, null, 2));
 }
 
@@ -548,7 +560,7 @@ main().catch((error) => {
   console.error(error && error.stack ? error.stack : String(error));
   process.exit(1);
 });
-`, function.EntryHandler, function.EntryHandler, function.EntryHandler, function.EntryHandler)
+`, function.EntryHandler, function.EntryHandler, function.EntryHandler, function.EntryHandler, function.TriggerType, function.FunctionCode)
 	if err := os.WriteFile(runnerPath, []byte(runnerCode), 0o644); err != nil {
 		return "", "", fmt.Errorf("写入 Node.js 云函数运行器失败: %w", err)
 	}
@@ -578,12 +590,18 @@ func runPythonFunction(
 
 	runnerPath := filepath.Join(workdir, "runner.py")
 	runnerCode := fmt.Sprintf(`import importlib.util
+import inspect
 import json
 import os
 import sys
 import traceback
 
 payload = json.loads(os.environ.get("SHS_FUNCTION_PAYLOAD", "{}"))
+context = {
+    "requestId": payload.get("requestId") or payload.get("request", {}).get("headers", {}).get("x-request-id") or "local-function-run",
+    "triggerType": "%s",
+    "functionCode": "%s",
+}
 spec = importlib.util.spec_from_file_location("handler", "handler.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -593,12 +611,15 @@ if not callable(handler):
     raise Exception("缺少可执行的 handler 函数")
 
 try:
-    result = handler(payload)
+    if len(inspect.signature(handler).parameters) >= 2:
+        result = handler(payload, context)
+    else:
+        result = handler(payload)
     sys.stdout.write(json.dumps(result if result is not None else {}, ensure_ascii=False, indent=2))
 except Exception:
     traceback.print_exc()
     sys.exit(1)
-`, function.EntryHandler)
+`, function.TriggerType, function.FunctionCode, function.EntryHandler)
 	if err := os.WriteFile(runnerPath, []byte(runnerCode), 0o644); err != nil {
 		return "", "", fmt.Errorf("写入 Python 云函数运行器失败: %w", err)
 	}
@@ -616,7 +637,7 @@ func executeCommand(
 ) (string, string, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Dir = workdir
-	cmd.Env = append(os.Environ(), "SHS_FUNCTION_PAYLOAD="+payloadJSON)
+	cmd.Env = buildCloudFunctionEnv(payloadJSON)
 
 	var stdout bytes.Buffer
 	var stderr bytes.Buffer
@@ -625,21 +646,95 @@ func executeCommand(
 
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return stdout.String(), stderr.String(), fmt.Errorf("云函数执行超时，超过限制后已终止")
+			return truncateCloudFunctionOutput(stdout.String()),
+				truncateCloudFunctionOutput(stderr.String()),
+				fmt.Errorf("云函数执行超时，超过限制后已终止")
 		}
 		if stderr.Len() > 0 {
-			return stdout.String(), stderr.String(), fmt.Errorf("云函数执行失败: %s", strings.TrimSpace(stderr.String()))
+			return truncateCloudFunctionOutput(stdout.String()),
+				truncateCloudFunctionOutput(stderr.String()),
+				fmt.Errorf("云函数执行失败: %s", truncateCloudFunctionOutput(strings.TrimSpace(stderr.String())))
 		}
-		return stdout.String(), stderr.String(), fmt.Errorf("云函数执行失败: %w", err)
+		return truncateCloudFunctionOutput(stdout.String()),
+			truncateCloudFunctionOutput(stderr.String()),
+			fmt.Errorf("云函数执行失败: %w", err)
 	}
 
-	return strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String()), nil
+	return truncateCloudFunctionOutput(strings.TrimSpace(stdout.String())),
+		truncateCloudFunctionOutput(strings.TrimSpace(stderr.String())),
+		nil
+}
+
+func validateCloudFunctionSource(runtime string, sourceCode string) error {
+	lowerSource := strings.ToLower(sourceCode)
+	forbiddenTokens := []string{
+		"child_process",
+		"require(\"fs\")",
+		"require('fs')",
+		"require(\"net\")",
+		"require('net')",
+		"require(\"http\")",
+		"require('http')",
+		"require(\"https\")",
+		"require('https')",
+		"process.env",
+		"import os",
+		"from os import",
+		"import subprocess",
+		"from subprocess import",
+		"import socket",
+		"from socket import",
+		"open(",
+		"__import__",
+		"eval(",
+		"exec(",
+	}
+
+	for _, token := range forbiddenTokens {
+		if strings.Contains(lowerSource, token) {
+			return fmt.Errorf("云函数源码包含受限能力 %q，请移除文件、网络、进程或动态执行相关调用", token)
+		}
+	}
+
+	if runtime == "nodejs" && strings.Contains(lowerSource, "require(") {
+		return fmt.Errorf("Node.js 云函数暂不允许加载外部模块，请使用纯函数逻辑完成交付验收")
+	}
+
+	return nil
+}
+
+func buildCloudFunctionEnv(payloadJSON string) []string {
+	env := []string{"SHS_FUNCTION_PAYLOAD=" + payloadJSON}
+	if pathValue := os.Getenv("PATH"); pathValue != "" {
+		env = append(env, "PATH="+pathValue)
+	}
+	if homeValue := os.Getenv("HOME"); homeValue != "" {
+		env = append(env, "HOME="+homeValue)
+	}
+	return env
+}
+
+func truncateCloudFunctionOutput(value string) string {
+	if len([]byte(value)) <= baasFunctionOutputMaxBytes {
+		return value
+	}
+
+	runes := []rune(value)
+	var builder strings.Builder
+	for _, item := range runes {
+		if builder.Len()+len(string(item)) > baasFunctionOutputMaxBytes {
+			break
+		}
+		builder.WriteRune(item)
+	}
+	builder.WriteString("\n... 输出已截断，最多保留 32KB")
+	return builder.String()
 }
 
 // toBaaSFunctionItem 负责转换云函数列表项。
 func toBaaSFunctionItem(function model.BaaSCloudFunction) BaaSFunctionItem {
 	lastRunAt := ""
-	if !function.LastRunAt.IsZero() {
+	if function.LastRunAt != nil && !function.LastRunAt.IsZero() {
 		lastRunAt = function.LastRunAt.Format(time.DateTime)
 	}
 

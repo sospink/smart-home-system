@@ -5,6 +5,7 @@ import "time"
 // BaaSObjectFile 描述对象存储中的文件元数据。
 type BaaSObjectFile struct {
 	ID          uint      `gorm:"primaryKey"`
+	TenantCode  string    `gorm:"size:64;index;not null;default:sample-room-a"`
 	BucketName  string    `gorm:"size:64;index;not null"`
 	FileName    string    `gorm:"size:255;not null"`
 	StoredName  string    `gorm:"size:255;uniqueIndex;not null"`

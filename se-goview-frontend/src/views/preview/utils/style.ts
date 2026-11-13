@@ -24,9 +24,9 @@ export const getSizeStyle = (attr: AttrType, scale?: number) => {
 }
 
 // 设置状态样式
-export const getStatusStyle = (attr: StatusType) => {
+export const getStatusStyle = (attr?: StatusType) => {
   return {
-    display: attr.hide ? 'none' : 'block'
+    display: attr?.hide ? 'none' : 'block'
   }
 }
 

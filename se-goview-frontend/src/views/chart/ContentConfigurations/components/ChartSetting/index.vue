@@ -14,7 +14,10 @@
 </template>
 
 <script setup lang="ts">
-import { NameSetting, PositionSetting, SizeSetting, StylesSetting } from '@/components/Pages/ChartItemSetting'
+import NameSetting from '@/components/Pages/ChartItemSetting/NameSetting.vue'
+import PositionSetting from '@/components/Pages/ChartItemSetting/PositionSetting.vue'
+import SizeSetting from '@/components/Pages/ChartItemSetting/SizeSetting.vue'
+import StylesSetting from '@/components/Pages/ChartItemSetting/StylesSetting.vue'
 import { useTargetData } from '../hooks/useTargetData.hook'
 const { targetData, chartEditStore } = useTargetData()
 </script>

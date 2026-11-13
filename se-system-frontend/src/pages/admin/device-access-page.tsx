@@ -1,19 +1,23 @@
 import {
   ModalForm,
-  ProCard,
   ProFormSelect,
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Popconfirm, Space, Tag, Typography, message } from "antd";
-import { useMemo, useState } from "react";
+import { Alert, Button, Empty, Popconfirm, Space, Tag, message } from "antd";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { hasPermission } from "../../lib/permissions";
+import { getRequestErrorDescription } from "../../lib/request";
 import {
   createDeviceAccessPolicy,
   deleteDeviceAccessPolicy,
@@ -74,6 +78,11 @@ function renderAccessLevel(level: DeviceAccessPolicyItem["access_level"]) {
 export function DeviceAccessPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
   const [filters, setFilters] = useState<DeviceAccessFilters>({
     keyword: "",
     tenantCode: user?.tenant_code ?? "",
@@ -158,16 +167,15 @@ export function DeviceAccessPage() {
     () => policiesQuery.data?.items ?? [],
     [policiesQuery.data],
   );
-  const userPolicyCount = policyItems.filter(
-    (item) => item.target_type === "user",
-  ).length;
-  const projectPolicyCount = policyItems.filter(
-    (item) => item.target_type === "project",
-  ).length;
-  const boundDeviceCount = policyItems.reduce(
-    (sum, item) => sum + item.device_count,
-    0,
-  );
+  const policySummary = policiesQuery.data?.summary;
+  const platformUnavailable =
+    !connectivity.browserOnline || !connectivity.backendReachable;
+  const policyDataUnavailable = policiesQuery.isError || platformUnavailable;
+  const policyStatsUnavailable = policyDataUnavailable || !policiesQuery.data;
+  const tenantDataUnavailable =
+    tenantsQuery.isError || platformUnavailable || !tenantsQuery.data;
+  const policyActionsUnavailable =
+    policyStatsUnavailable || tenantDataUnavailable || !activeTenantCode;
 
   const tenantOptions = useMemo(
     () =>
@@ -208,6 +216,14 @@ export function DeviceAccessPage() {
       })),
     [devicesQuery.data],
   );
+  const targetOptionsQuery =
+    formTargetType === "user" ? usersQuery : projectsQuery;
+  const editorDependenciesUnavailable =
+    policyActionsUnavailable ||
+    targetOptionsQuery.isError ||
+    !targetOptionsQuery.data ||
+    devicesQuery.isError ||
+    !devicesQuery.data;
 
   const openCreateModal = () => {
     const tenantCode = activeTenantCode;
@@ -235,8 +251,8 @@ export function DeviceAccessPage() {
         queryKey: ["device-access-policies"],
       });
     },
-    onError: (error: Error) =>
-      message.error(error.message || "创建设备访问策略失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "创建设备访问策略失败")),
   });
 
   const updateMutation = useMutation({
@@ -255,8 +271,8 @@ export function DeviceAccessPage() {
         queryKey: ["device-access-policies"],
       });
     },
-    onError: (error: Error) =>
-      message.error(error.message || "保存设备访问策略失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "保存设备访问策略失败")),
   });
 
   const deleteMutation = useMutation({
@@ -267,7 +283,8 @@ export function DeviceAccessPage() {
         queryKey: ["device-access-policies"],
       });
     },
-    onError: () => message.error("删除设备访问策略失败"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "删除设备访问策略失败")),
   });
 
   return (
@@ -277,58 +294,40 @@ export function DeviceAccessPage() {
           statistic={{
             title: "策略总数",
             value: policiesQuery.data?.total ?? 0,
-            suffix: "条",
+            suffix: policyStatsUnavailable ? undefined : "条",
+            formatter: policyStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
           statistic={{
             title: "用户授权策略",
-            value: userPolicyCount,
-            suffix: "条",
+            value: policySummary?.user_policy_count ?? 0,
+            suffix: policyStatsUnavailable ? undefined : "条",
+            formatter: policyStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
           statistic={{
             title: "应用授权策略",
-            value: projectPolicyCount,
-            suffix: "条",
+            value: policySummary?.project_policy_count ?? 0,
+            suffix: policyStatsUnavailable ? undefined : "条",
+            formatter: policyStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
           statistic={{
-            title: "绑定设备数",
-            value: boundDeviceCount,
-            suffix: "台",
+            title: "唯一授权设备",
+            value: policySummary?.unique_device_count ?? 0,
+            suffix: policyStatsUnavailable ? undefined : "台",
+            formatter: policyStatsUnavailable ? () => "-" : undefined,
           }}
         />
       </div>
 
-      <ProCard
-        title="当前工作空间与访问范围说明"
-        extra={
-          currentTenant ? (
-            <Tag color="blue" bordered={false}>
-              当前工作空间：{currentTenant.workspace_name}
-            </Tag>
-          ) : null
-        }
-      >
-        <Typography.Text type="secondary">
-          当前页面用于配置用户或应用可访问的设备范围，支持按工作空间筛选授权对象、保存访问级别并回显设备访问矩阵。
-        </Typography.Text>
-      </ProCard>
-
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          initialValues={{ ...filters, tenantCode: activeTenantCode }}
-          submitter={{
-            searchConfig: {
-              submitText: "权限筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      <StandardFilterCard
+        title="权限筛选"
+        initialValues={{ ...filters, tenantCode: activeTenantCode }}
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
               tenantCode: values.tenantCode ?? "",
@@ -336,8 +335,8 @@ export function DeviceAccessPage() {
             });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-        >
+        }}
+      >
           <ProFormSelect
             name="tenantCode"
             label="工作空间"
@@ -359,27 +358,82 @@ export function DeviceAccessPage() {
             label="关键字"
             placeholder="工作空间 / 授权对象 / 设备名称"
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
+
+      {tenantsQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="当前工作空间信息加载失败"
+          description={getRequestErrorDescription(
+            tenantsQuery.error,
+            "当前无法确认设备访问策略所属的工作空间，请稍后重试。",
+          )}
+          action={(
+            <Button size="small" onClick={() => void tenantsQuery.refetch()}>
+              重新加载
+            </Button>
+          )}
+        />
+      ) : null}
+
+      {policiesQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="设备访问权限加载失败"
+          description={getRequestErrorDescription(
+            policiesQuery.error,
+            "请检查后端服务或网络连接后重试",
+          )}
+          action={
+            <Button size="small" onClick={() => void policiesQuery.refetch()}>
+              重新加载
+            </Button>
+          }
+        />
+      ) : null}
 
       <ProTable<DeviceAccessPolicyItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={policiesQuery.isLoading}
+        loading={policiesQuery.isLoading || policiesQuery.isFetching}
         dataSource={policyItems}
         headerTitle="设备访问权限矩阵"
         toolBarRender={() => [
+          currentTenant ? (
+            <Tag key="current-tenant" color="blue" bordered={false}>
+              {currentTenant.workspace_name}
+            </Tag>
+          ) : null,
           <Button
             key="create-policy"
             type="primary"
-            disabled={!hasPermission(user, "device.access.manage")}
+            disabled={
+              policyActionsUnavailable ||
+              !hasPermission(user, "device.access.manage")
+            }
             onClick={openCreateModal}
           >
             新建授权策略
           </Button>,
         ]}
         scroll={{ x: "max-content", scrollToFirstRowOnChange: true }}
+        locale={{
+          emptyText: (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={
+                policyDataUnavailable
+                  ? "平台服务暂不可达，正在等待自动恢复"
+                  : filters.keyword || filters.targetType
+                    ? "没有符合筛选条件的授权策略"
+                    : "当前工作空间暂无授权策略"
+              }
+            />
+          ),
+        }}
         pagination={{
           current: pagination.current,
           pageSize: pagination.pageSize,
@@ -475,7 +529,10 @@ export function DeviceAccessPage() {
                 <Button
                   size="small"
                   type="link"
-                  disabled={!hasPermission(user, "device.access.manage")}
+                  disabled={
+                    policyActionsUnavailable ||
+                    !hasPermission(user, "device.access.manage")
+                  }
                   onClick={() => openEditModal(record)}
                 >
                   编辑
@@ -488,7 +545,10 @@ export function DeviceAccessPage() {
                     size="small"
                     type="link"
                     danger
-                    disabled={!hasPermission(user, "device.access.manage")}
+                    disabled={
+                      policyActionsUnavailable ||
+                      !hasPermission(user, "device.access.manage")
+                    }
                     loading={deleteMutation.isPending}
                   >
                     删除
@@ -504,11 +564,14 @@ export function DeviceAccessPage() {
         title={editingPolicy ? "编辑设备访问策略" : "新建设备访问策略"}
         open={editorVisible}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => {
             setEditorVisible(false);
             setEditingPolicy(null);
           },
+        }}
+        submitter={{
+          submitButtonProps: { disabled: editorDependenciesUnavailable },
         }}
         initialValues={
           editingPolicy
@@ -536,6 +599,11 @@ export function DeviceAccessPage() {
           }
         }}
         onFinish={async (values) => {
+          if (editorDependenciesUnavailable) {
+            message.warning("授权候选数据尚未就绪，当前无法保存设备访问策略");
+            return false;
+          }
+
           const payload: DeviceAccessPolicyPayload = {
             tenant_code: values.tenant_code,
             target_type: values.target_type!,
@@ -558,6 +626,48 @@ export function DeviceAccessPage() {
           return true;
         }}
       >
+        {tenantsQuery.isError ? (
+          <Alert
+            showIcon
+            type="error"
+            message="工作空间候选加载失败"
+            description="无法确认当前授权策略所属的工作空间。"
+            action={(
+              <Button size="small" onClick={() => void tenantsQuery.refetch()}>
+                重试
+              </Button>
+            )}
+          />
+        ) : null}
+        {targetOptionsQuery.isError ? (
+          <Alert
+            showIcon
+            type="error"
+            message={`${formTargetType === "user" ? "用户" : "应用项目"}候选加载失败`}
+            description={`无法获取当前工作空间下的${formTargetType === "user" ? "用户" : "应用项目"}，请重试。`}
+            action={(
+              <Button
+                size="small"
+                onClick={() => void targetOptionsQuery.refetch()}
+              >
+                重试
+              </Button>
+            )}
+          />
+        ) : null}
+        {devicesQuery.isError ? (
+          <Alert
+            showIcon
+            type="error"
+            message="设备候选加载失败"
+            description="无法获取当前工作空间下可授权的设备，请重试。"
+            action={(
+              <Button size="small" onClick={() => void devicesQuery.refetch()}>
+                重试
+              </Button>
+            )}
+          />
+        ) : null}
         <ProFormSelect
           name="tenant_code"
           label="工作空间"
@@ -581,10 +691,12 @@ export function DeviceAccessPage() {
           label="授权对象"
           rules={[{ required: true, message: "请选择授权对象" }]}
           options={formTargetType === "user" ? userOptions : projectOptions}
+          disabled={targetOptionsQuery.isError || platformUnavailable}
           placeholder={
             formTargetType === "user" ? "请选择用户" : "请选择应用项目"
           }
           fieldProps={{
+            loading: targetOptionsQuery.isLoading || targetOptionsQuery.isFetching,
             showSearch: true,
             optionFilterProp: "label",
           }}
@@ -606,8 +718,10 @@ export function DeviceAccessPage() {
           rules={[{ required: true, message: "请至少选择一个设备" }]}
           mode="multiple"
           options={deviceOptions}
+          disabled={devicesQuery.isError || platformUnavailable}
           placeholder={formTenantCode ? "请选择可访问设备" : "请先选择工作空间"}
           fieldProps={{
+            loading: devicesQuery.isLoading || devicesQuery.isFetching,
             maxTagCount: 3,
             showSearch: true,
             optionFilterProp: "label",

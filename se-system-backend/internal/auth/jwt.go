@@ -7,6 +7,7 @@ import (
 	"smart-home-system/se-system-backend/internal/config"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 )
 
 // TokenPair 描述访问令牌与刷新令牌的输出结果。
@@ -111,6 +112,7 @@ func (m *JWTManager) generateToken(
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    m.issuer,
 			Subject:   username,
+			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
 			IssuedAt:  jwt.NewNumericDate(now),
 			NotBefore: jwt.NewNumericDate(now),

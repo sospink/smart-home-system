@@ -8,8 +8,8 @@ type AttrType = PickCreateComponentType<'attr'>
 type StylesType = PickCreateComponentType<'styles'>
 
 // * 动画
-export const animationsClass = (animations: string[]) => {
-  if (animations.length) {
+export const animationsClass = (animations?: string[]) => {
+  if (animations?.length) {
     return `animate__animated  animate__${animations[0]}`
   }
   return ''
@@ -26,7 +26,8 @@ export const getFilterStyle = (styles?: StylesType | EditCanvasConfigType) => {
 }
 
 // * 变换
-export const getTransformStyle = (styles: StylesType) => {
+export const getTransformStyle = (styles?: StylesType) => {
+  if (!styles) return {}
   const { rotateZ, rotateX, rotateY, skewX, skewY } = styles
   return {
     transform: `rotateZ(${rotateZ || 0}deg) rotateX(${rotateX || 0}deg) rotateY(${rotateY || 0}deg) skewX(${

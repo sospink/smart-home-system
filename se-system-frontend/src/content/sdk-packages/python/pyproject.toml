@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smart-home-sdk"
+version = "1.2.0"
+description = "工业级全屋智能中枢控制系统 Python SDK 本地源码包"
+requires-python = ">=3.11"
+dependencies = ["requests>=2.31"]
+readme = "README.md"
+license = { text = "UNLICENSED" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["smart_home_sdk*"]

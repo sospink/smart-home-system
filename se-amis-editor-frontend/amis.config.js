@@ -8,7 +8,7 @@ const buildAssetsPublicPath =
 const devPort = Number(process.env.AMIS_EDITOR_DEV_PORT || 18083);
 const devHost = process.env.AMIS_EDITOR_DEV_HOST || 'localhost';
 const devAPITarget =
-  process.env.AMIS_EDITOR_DEV_API_TARGET || 'http://127.0.0.1:8080';
+  process.env.AMIS_EDITOR_DEV_API_TARGET || 'http://127.0.0.1:8082';
 // 统一路径解析
 function resolve(dir) {
   return path.resolve(__dirname, dir);

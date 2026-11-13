@@ -8,6 +8,7 @@ import {
   DatabaseOutlined,
   DeploymentUnitOutlined,
   DesktopOutlined,
+  DashboardOutlined,
   EyeOutlined,
   LaptopOutlined,
   MonitorOutlined,
@@ -28,6 +29,13 @@ export interface AppMenuItem {
 }
 
 export const appMenuItems: AppMenuItem[] = [
+  {
+    key: 'menu-dashboard',
+    path: '/admin/dashboard',
+    name: '管理控制台首页',
+    icon: <DashboardOutlined />,
+    description: '统一 Web 管理控制台首页',
+  },
   {
     key: 'menu-devices',
     path: '/admin/devices/list',
@@ -53,6 +61,11 @@ export const appMenuItems: AppMenuItem[] = [
         path: '/admin/devices/monitor',
         name: '实时监控面板',
         icon: <MonitorOutlined />,
+      },
+      {
+        path: '/admin/devices/scenes',
+        name: '场景管理',
+        icon: <AuditOutlined />,
       },
     ],
   },
@@ -144,6 +157,11 @@ export const appMenuItems: AppMenuItem[] = [
         icon: <BuildOutlined />,
       },
       {
+        path: '/ide/components/smart-home',
+        name: '智能家居专用组件区',
+        icon: <DeploymentUnitOutlined />,
+      },
+      {
         path: '/ide/code-editor',
         name: '代码编辑器',
         icon: <CodeOutlined />,
@@ -160,18 +178,13 @@ export const appMenuItems: AppMenuItem[] = [
       },
       {
         path: '/ide/preview',
-        name: '实时预览面板',
+        name: '实时预览',
         icon: <EyeOutlined />,
       },
       {
         path: '/ide/publish',
         name: '发布与分享',
         icon: <RocketOutlined />,
-      },
-      {
-        path: '/ide/components/smart-home',
-        name: '智能家居专用组件区',
-        icon: <DeploymentUnitOutlined />,
       },
     ],
   },

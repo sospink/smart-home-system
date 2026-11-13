@@ -5,9 +5,9 @@ import "time"
 // AppProject 描述应用项目管理页使用的项目基础信息。
 type AppProject struct {
 	ID              uint       `gorm:"primaryKey" json:"id"`
-	TenantCode      string     `gorm:"size:64;index;not null;default:sample-room-a" json:"tenant_code"`
+	TenantCode      string     `gorm:"size:64;index;uniqueIndex:uk_app_project_tenant_code,priority:1;not null;default:sample-room-a" json:"tenant_code"`
 	Name            string     `gorm:"size:128;not null" json:"name"`
-	ProjectCode     string     `gorm:"size:64;uniqueIndex;not null" json:"project_code"`
+	ProjectCode     string     `gorm:"size:64;uniqueIndex:uk_app_project_tenant_code,priority:2;not null" json:"project_code"`
 	TargetType      string     `gorm:"size:16;not null;default:Web" json:"target_type"`
 	Status          string     `gorm:"size:32;not null;default:draft" json:"status"`
 	TemplateName    string     `gorm:"size:64" json:"template_name"`

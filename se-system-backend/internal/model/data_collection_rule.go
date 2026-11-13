@@ -12,7 +12,7 @@ type DataCollectionRule struct {
 	TenantCode      string `gorm:"size:64"`
 	DeviceIDs       string `gorm:"type:text"`
 	IntervalSeconds int    `gorm:"not null;default:60"`
-	Status          string `gorm:"size:32;not null;default:active"`
+	Status          string `gorm:"size:32;not null;default:disabled"`
 	LatestRunAt     *time.Time
 	LatestResult    string `gorm:"type:text"`
 	CreatedBy       string `gorm:"size:64"`

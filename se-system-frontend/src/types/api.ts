@@ -10,6 +10,10 @@ export interface PaginatedList<T> {
   page_size: number;
 }
 
+export interface DeviceListResult extends PaginatedList<DeviceItem> {
+  access_restricted: boolean;
+}
+
 export interface TokenPair {
   access_token: string;
   refresh_token: string;
@@ -51,18 +55,75 @@ export interface CreateUserPayload {
   role_code: string;
 }
 
+export interface UserListResult extends PaginatedList<UserListItem> {
+  active_count: number;
+  disabled_count: number;
+}
+
+export interface BatchImportUserPayload {
+  username: string;
+  display_name: string;
+  email?: string;
+  password: string;
+  role_code?: "developer";
+}
+
+export interface BatchImportUsersPayload {
+  users: BatchImportUserPayload[];
+}
+
+export interface BatchImportUsersResult {
+  created_count: number;
+  items: UserListItem[];
+}
+
 export interface DeviceItem {
   id: number;
   name: string;
   product_key: string;
   category: string;
+  model_code: string;
   tenant_code: string;
   group_name: string;
   tags: string;
   status: "online" | "offline" | "disabled";
+  alarm_info: string;
+  gateway_code: string;
+  protocol_type: string;
+  source_type: string;
+  source_kind: "real" | "sample";
+  external_device_id: string;
   description: string;
+  control_supported: boolean;
+  control_available: boolean;
+  last_sync_at?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface DashboardSummary {
+  devices: {
+    real_hardware_count: number;
+    online_real_hardware_count: number;
+    read_only_entity_count: number;
+    access_restricted: boolean;
+    online_status_source: "snapshot";
+    latest_status_at: string;
+    snapshot_fresh: boolean;
+    snapshot_age_seconds: number;
+  };
+  projects: {
+    total: number;
+    draft_count: number;
+    published_count: number;
+    archived_count: number;
+    h5_count: number;
+    web_count: number;
+  };
+  users: {
+    total: number;
+    active_count: number;
+  };
 }
 
 export interface ResetUserPasswordPayload {
@@ -76,18 +137,32 @@ export interface DeviceStatusSnapshot {
   category: string;
   group_name: string;
   status: DeviceItem["status"];
+  alarm_info: string;
   reported_at: string;
-  signal_level: number;
+  signal_level: number | null;
+  status_source: string;
+  source_type: string;
+  source_kind: DeviceItem["source_kind"];
+  is_sample: boolean;
 }
 
 export interface DeviceStatusMessage {
   type: "device_status_snapshot";
   timestamp: string;
+  source_status: "live" | "partial" | "snapshot";
+  source_message: string;
+  refreshed_at?: string;
   data: DeviceStatusSnapshot[];
   summary: {
     online_count: number;
     offline_count: number;
     disabled_count: number;
+    alarm_count: number;
+    alarm_record_count: number;
+    live_count: number;
+    snapshot_count: number;
+    real_entity_count: number;
+    sample_count: number;
   };
 }
 
@@ -95,9 +170,11 @@ export interface DevicePayload {
   name: string;
   product_key: string;
   category: string;
+  model_code?: string;
   group_name?: string;
   tags?: string;
   status?: DeviceItem["status"];
+  alarm_info?: string;
   description?: string;
 }
 
@@ -128,6 +205,12 @@ export interface DeviceGatewayItem {
   host: string;
   port: number;
   protocol_summary: string;
+  driver_type: string;
+  driver_version: string;
+  capabilities: string[];
+  field_access_ready: boolean;
+  last_error: string;
+  config_json: string;
   description: string;
   last_heartbeat_at: string;
   online_device_count: number;
@@ -138,23 +221,66 @@ export interface DeviceProtocolItem {
   code: string;
   name: string;
   status: "ready" | "standby" | "offline";
+  configured: boolean;
   version: string;
   default_port: number;
+  capabilities: string[];
+  field_access_ready: boolean;
+  execution_ready: boolean;
   connected_device_count: number;
+  last_heartbeat_at: string;
+  last_error: string;
   description: string;
 }
 
 export interface DeviceGatewayOverview {
   gateway: DeviceGatewayItem;
+  drivers: DeviceProtocolItem[];
   protocols: DeviceProtocolItem[];
 }
 
 export interface DeviceGatewayPayload {
+  gateway_code?: string;
   name: string;
   status?: DeviceGatewayItem["status"];
   host: string;
   port?: number;
+  driver_type?: string;
+  config_json?: string;
   description?: string;
+}
+
+export interface DeviceGatewayEventItem {
+  id: number;
+  tenant_code: string;
+  gateway_code: string;
+  driver_code: string;
+  protocol_type: string;
+  event_type: "config_update" | "discover" | "sync" | "telemetry" | "control" | string;
+  status: "success" | "failed" | string;
+  device_id?: number;
+  device_product_key: string;
+  message: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface DeviceGatewayDiscoverResult {
+  gateway_code: string;
+  discovered_count: number;
+  created_count: number;
+  updated_count: number;
+  last_discovered_at: string;
+}
+
+export interface DeviceGatewaySyncResult {
+  gateway_code: string;
+  updated_device_count: number;
+  failed_device_count: number;
+  telemetry_count: number;
+  failed_telemetry_count: number;
+  last_synced_at: string;
+  status: string;
 }
 
 export interface DeviceModelItem {
@@ -191,6 +317,7 @@ export interface DeviceModelPayload {
 
 export interface AuditLogItem {
   id: number;
+  tenant_code: string;
   user_id: number;
   username: string;
   role_code: string;
@@ -203,6 +330,24 @@ export interface AuditLogItem {
   user_agent: string;
   detail: string;
   created_at: string;
+}
+
+export interface AuditLogListParams {
+  page?: number;
+  pageSize?: number;
+  keyword?: string;
+  username?: string;
+  action?: string;
+  resource?: string;
+  result?: "success" | "failed" | "";
+  startAt?: string;
+  endAt?: string;
+}
+
+export interface AuditLogListResult extends PaginatedList<AuditLogItem> {
+  success_count: number;
+  failed_count: number;
+  action_options: string[];
 }
 
 export interface UserListParams {
@@ -279,6 +424,8 @@ export interface DeviceListParams {
   status?: string;
   category?: string;
   tenantCode?: string;
+  sourceScope?: "real" | "sample" | "all";
+  gatewayCode?: string;
 }
 
 export interface DeviceAccessPolicyItem {
@@ -307,6 +454,14 @@ export interface DeviceAccessPolicyListParams {
   targetType?: "user" | "project" | "";
 }
 
+export interface DeviceAccessPolicyListResult extends PaginatedList<DeviceAccessPolicyItem> {
+  summary: {
+    user_policy_count: number;
+    project_policy_count: number;
+    unique_device_count: number;
+  };
+}
+
 export interface DeviceAccessPolicyPayload {
   tenant_code?: string;
   target_type: "user" | "project";
@@ -326,6 +481,7 @@ export interface BaaSDatabaseSummary {
 
 export interface BaaSCollectionItem {
   id: number;
+  tenant_code: string;
   name: string;
   collection_code: string;
   description: string;
@@ -353,6 +509,7 @@ export interface BaaSCollectionPayload {
 
 export interface BaaSRecordItem {
   id: number;
+  tenant_code: string;
   collection_id: number;
   record_key: string;
   title: string;
@@ -380,10 +537,13 @@ export interface BaaSObjectStorageSummary {
   file_count: number;
   used_storage_bytes: number;
   object_storage_capacity_gb: number;
+  storage_available: boolean;
+  storage_status_message: string;
 }
 
 export interface BaaSObjectFileItem {
   id: number;
+  tenant_code: string;
   bucket_name: string;
   file_name: string;
   stored_name: string;
@@ -525,13 +685,16 @@ export interface BaaSDeployProfilesResult {
 
 export interface BaaSScheduledTaskItem {
   id: number;
+  tenant_code: string;
   name: string;
   task_code: string;
   task_type: "device-control" | "data-collect" | "scene-trigger";
   status: "active" | "paused";
   interval_minutes: number;
   target_value: string;
+  action_value: string;
   action_summary: string;
+  last_status: "idle" | "success" | "failed";
   last_result: string;
   run_count: number;
   created_by: string;
@@ -556,6 +719,7 @@ export interface BaaSScheduledTaskPayload {
   status?: "active" | "paused";
   interval_minutes: number;
   target_value?: string;
+  action_value?: string;
   action_summary?: string;
   created_by?: string;
 }
@@ -578,6 +742,7 @@ export interface APIPlatformOverview {
   api_base_url: string;
   websocket_url: string;
   mqtt_broker_url: string;
+  mqtt_execution_status: string;
   available_count: number;
   planned_count: number;
   recent_debug_actions: APIDebugAction[];
@@ -640,6 +805,7 @@ export interface APIRegistryEntry {
 export interface APIEndpointItem {
   id: string;
   group: string;
+  business_category: string;
   name: string;
   method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   path: string;
@@ -655,12 +821,15 @@ export interface APIEndpointItem {
   requires_broker: boolean;
   contract_clauses: string[];
   request_schema: APIRequestSchema;
+  required_permissions: string[];
+  can_execute: boolean;
 }
 
 export interface APIRESTCatalog {
   api_base_url: string;
   auth_header: string;
   groups: string[];
+  business_categories: string[];
   items: APIEndpointItem[];
 }
 
@@ -712,6 +881,8 @@ export interface APIMQTTDocument {
   broker_url: string;
   client_pattern: string;
   auth_mode: string;
+  execution_available: boolean;
+  execution_status: string;
   usage_steps: string[];
   topics: APIMQTTTopic[];
   subscribe_code: string;
@@ -725,6 +896,7 @@ export interface APIDocumentSection {
   summary: string;
   bullets: string[];
   code_example: string;
+  content_markdown: string;
 }
 
 export interface APIErrorCode {
@@ -749,6 +921,7 @@ export interface APIDebuggerExecuteRequest {
   query_params?: Record<string, string>;
   headers?: Record<string, string>;
   body_text?: string;
+  confirm_dangerous_action?: boolean;
 }
 
 export interface APIDebuggerExecuteResult {
@@ -859,13 +1032,49 @@ export interface AmisSSOTicketResult {
   expiresIn: number;
 }
 
+export interface AmisAPIBinding {
+  label: string;
+  method: string;
+  url: string;
+  source: string;
+}
+
+export interface AmisLogicBinding {
+  label: string;
+  action: string;
+  target: string;
+}
+
 export interface AmisProjectPageResult {
   project: AppProjectItem;
   schema_json: string;
   component_count: number;
+  module_count: number;
+  api_bindings: AmisAPIBinding[];
+  logic_bindings: AmisLogicBinding[];
   last_saved_at: string;
   has_custom_schema: boolean;
   editor_status: string;
+}
+
+export interface OnlineIDEStatus {
+  configured: boolean;
+  available: boolean;
+  status_message: string;
+  session_init_url: string;
+  entry_label: string;
+  sample_files: Array<{
+    path: string;
+    label: string;
+    language: string;
+  }>;
+  capabilities: string[];
+}
+
+export interface OnlineIDESessionTicket {
+  ticket: string;
+  session_init_url: string;
+  expires_in: number;
 }
 
 export interface SwitchTenantResponse {
@@ -967,6 +1176,7 @@ export interface AppProjectVersionSnapshot {
 
 export interface AppProjectVersionItem {
   id: number;
+  tenant_code: string;
   project_id: number;
   project_name: string;
   version_code: string;
@@ -1014,6 +1224,7 @@ export interface AppProjectVersionCompareResult {
 
 export interface AppPackageItem {
   id: number;
+  tenant_code: string;
   project_id: number;
   project_name: string;
   package_code: string;
@@ -1053,6 +1264,7 @@ export interface AppPackagePayload {
 
 export interface AppReleaseItem {
   id: number;
+  tenant_code: string;
   project_id: number;
   project_name: string;
   release_code: string;
@@ -1138,6 +1350,7 @@ export interface DataCollectionRuleListParams {
   keyword?: string;
   status?: string;
   sourceType?: string;
+  sourceScope?: "real" | "sample" | "all";
 }
 
 export interface DataCollectionRulePayload {
@@ -1156,12 +1369,21 @@ export interface DataCollectionRuleListResponse extends PaginatedList<DataCollec
   summary: DataCollectionSummary;
 }
 
+export interface DataCollectionRunResult {
+  rule: DataCollectionRuleItem;
+  created_count: number;
+  real_count: number;
+  sample_count: number;
+  message: string;
+}
+
 export interface DataCollectionLogItem {
   id: number;
   device_id: number;
   device_name: string;
   product_key: string;
   source_type: string;
+  is_sample: boolean;
   metric_type: string;
   numeric_value: number;
   string_value: string;
@@ -1175,11 +1397,17 @@ export interface DataCollectionLogListParams {
   pageSize?: number;
   keyword?: string;
   sourceType?: string;
+  sourceScope?: "real" | "sample" | "all";
   deviceId?: number;
 }
 
 export interface DataTimeseriesOverview {
   storage_mode: string;
+  storage_available: boolean;
+  storage_status: string;
+  influx_org: string;
+  influx_bucket: string;
+  archived_point_count: number;
   retention_days: number;
   point_count: number;
   device_count: number;
@@ -1195,6 +1423,7 @@ export interface DataQueryParams {
   pageSize?: number;
   deviceId?: number;
   sourceType?: string;
+  sourceScope?: "real" | "sample" | "all";
   metricType?: string;
   keyword?: string;
   startAt?: string;
@@ -1208,12 +1437,27 @@ export interface DataQueryItem {
   product_key: string;
   tenant_code: string;
   source_type: string;
+  source_label: string;
+  is_sample: boolean;
   metric_type: string;
+  metric_label: string;
   numeric_value: number;
   string_value: string;
   unit: string;
   reported_at: string;
   payload_json: string;
+}
+
+export interface DataFilterOption {
+  value: string;
+  label: string;
+  unit: string;
+  count: number;
+}
+
+export interface DataFilterOptionsResult {
+  source_types: DataFilterOption[];
+  metric_types: DataFilterOption[];
 }
 
 export interface DataAnalyticsSeriesPoint {
@@ -1234,6 +1478,10 @@ export interface DataAnalyticsSummary {
 
 export interface DataAnalyticsResult {
   summary: DataAnalyticsSummary;
+  metric_type: string;
+  unit: string;
+  comparable: boolean;
+  comparison_message: string;
   trend_series: DataAnalyticsSeriesPoint[];
   source_breakdown: DataAnalyticsSeriesPoint[];
   device_ranking: DataAnalyticsSeriesPoint[];
@@ -1249,5 +1497,8 @@ export interface VisualizationChartDefinition {
 
 export interface VisualizationCatalog {
   chart_count: number;
+  data_point_count: number;
+  device_count: number;
+  latest_reported_at: string;
   charts: VisualizationChartDefinition[];
 }

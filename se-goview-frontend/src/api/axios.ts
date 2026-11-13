@@ -67,8 +67,13 @@ axiosInstance.interceptors.response.use(
       return Promise.resolve(res.data)
     }
 
-    // 固定错误码重定向
-    if (ErrorPageNameMap.get(code)) {
+    // 项目读取和数据源请求由页面展示可恢复的业务状态，其余全局错误沿用异常页。
+    const requestURL = res.config.url || ''
+    const isProjectWorkspaceRequest = requestURL.includes('project/getData') || requestURL.includes('datasources/query')
+    if (isProjectWorkspaceRequest) {
+      return Promise.resolve(res.data)
+    }
+    if (ErrorPageNameMap.get(code) && !isProjectWorkspaceRequest) {
       redirectErrorPage(code)
       return Promise.resolve(res.data)
     }

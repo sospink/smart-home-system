@@ -3,7 +3,10 @@
     class="chart-item"
     :id="item.id"
     v-for="(item, index) in chartEditStore.componentList"
-    :class="animationsClass(item.styles.animations)"
+    :class="[
+      animationsClass(item.styles?.animations),
+      { 'platform-echarts-panel': isPlatformEcharts(item) }
+    ]"
     :key="item.id"
     :style="{
       ...getComponentAttrStyle(item.attr, index),
@@ -41,11 +44,11 @@
 </template>
 
 <script setup lang="ts">
-import { PropType, computed, onMounted } from 'vue'
+import { PropType, computed, onBeforeUnmount, onMounted } from 'vue'
 import { useChartDataPondFetch } from '@/hooks'
 import { ChartEditStorageType } from '../../index.d'
 import { PreviewRenderGroup } from '../PreviewRenderGroup/index'
-import { CreateComponentGroupType } from '@/packages/index.d'
+import { ChartFrameEnum, CreateComponentGroupType, CreateComponentType } from '@/packages/index.d'
 import { chartColors } from '@/settings/chartThemes/index'
 import { useChartEditStore } from '@/store/modules/chartEditStore/chartEditStore'
 import { animationsClass, getFilterStyle, getTransformStyle, getBlendModeStyle, colorCustomMerge } from '@/utils'
@@ -55,6 +58,10 @@ import { useLifeHandler } from '@/hooks'
 // 初始化数据池
 const { initDataPond, clearMittDataPondMap } = useChartDataPondFetch()
 const chartEditStore = useChartEditStore()
+
+const isPlatformEcharts = (item: CreateComponentType) => {
+  return item.chartConfig.chartFrame === ChartFrameEnum.ECHARTS && item.request.platformDataSource?.enabled === true
+}
 
 // const props = defineProps({
 //   localStorageInfo: {
@@ -80,10 +87,19 @@ clearMittDataPondMap()
 onMounted(() => {
   initDataPond(useChartEditStore)
 })
+onBeforeUnmount(clearMittDataPondMap)
 </script>
 
 <style lang="scss" scoped>
 .chart-item {
   position: absolute;
+}
+
+.platform-echarts-panel {
+  overflow: hidden;
+  border: 1px solid rgba(74, 144, 226, 0.28);
+  border-radius: 4px;
+  background: linear-gradient(180deg, rgba(17, 43, 82, 0.82), rgba(7, 23, 46, 0.74));
+  box-shadow: inset 0 1px 0 rgba(100, 205, 255, 0.06);
 }
 </style>

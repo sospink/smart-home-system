@@ -11,23 +11,56 @@ import (
 
 // Config 汇总系统运行所需的全部配置项。
 type Config struct {
-	App       AppConfig       `mapstructure:"app"`
-	HTTP      HTTPConfig      `mapstructure:"http"`
-	IDE       IDEConfig       `mapstructure:"ide"`
-	BaaS      BaaSConfig      `mapstructure:"baas"`
-	WebSocket WebSocketConfig `mapstructure:"websocket"`
-	MySQL     MySQLConfig     `mapstructure:"mysql"`
-	Redis     RedisConfig     `mapstructure:"redis"`
-	Log       LogConfig       `mapstructure:"log"`
-	JWT       JWTConfig       `mapstructure:"jwt"`
-	Casbin    CasbinConfig    `mapstructure:"casbin"`
-	Bootstrap BootstrapConfig `mapstructure:"bootstrap"`
+	App           AppConfig           `mapstructure:"app"`
+	HTTP          HTTPConfig          `mapstructure:"http"`
+	IDE           IDEConfig           `mapstructure:"ide"`
+	BaaS          BaaSConfig          `mapstructure:"baas"`
+	HomeAssistant HomeAssistantConfig `mapstructure:"home_assistant"`
+	MQTT          MQTTConfig          `mapstructure:"mqtt"`
+	InfluxDB      InfluxDBConfig      `mapstructure:"influxdb"`
+	WebSocket     WebSocketConfig     `mapstructure:"websocket"`
+	MySQL         MySQLConfig         `mapstructure:"mysql"`
+	Redis         RedisConfig         `mapstructure:"redis"`
+	Log           LogConfig           `mapstructure:"log"`
+	JWT           JWTConfig           `mapstructure:"jwt"`
+	Casbin        CasbinConfig        `mapstructure:"casbin"`
+	Bootstrap     BootstrapConfig     `mapstructure:"bootstrap"`
+}
+
+// MQTTConfig 描述 MQTT Broker 连接、鉴权与调试超时配置。
+type MQTTConfig struct {
+	Enabled          bool          `mapstructure:"enabled"`
+	BrokerURL        string        `mapstructure:"broker_url"`
+	ClientID         string        `mapstructure:"client_id"`
+	Username         string        `mapstructure:"username"`
+	Password         string        `mapstructure:"password"`
+	ConnectTimeout   time.Duration `mapstructure:"connect_timeout"`
+	OperationTimeout time.Duration `mapstructure:"operation_timeout"`
+}
+
+// InfluxDBConfig 描述 InfluxDB OSS 时序归档连接与保留策略配置。
+type InfluxDBConfig struct {
+	Enabled        bool          `mapstructure:"enabled"`
+	URL            string        `mapstructure:"url"`
+	Token          string        `mapstructure:"token"`
+	Org            string        `mapstructure:"org"`
+	Bucket         string        `mapstructure:"bucket"`
+	RetentionDays  int           `mapstructure:"retention_days"`
+	RequestTimeout time.Duration `mapstructure:"request_timeout"`
+}
+
+// HomeAssistantConfig 描述真实 Home Assistant 接入凭据与请求超时配置。
+type HomeAssistantConfig struct {
+	Token               string        `mapstructure:"token"`
+	RequestTimeout      time.Duration `mapstructure:"request_timeout"`
+	ConfirmationTimeout time.Duration `mapstructure:"confirmation_timeout"`
 }
 
 // IDEConfig 描述在线 IDE 的接入地址与认证配置。
 type IDEConfig struct {
-	BaseURL  string `mapstructure:"base_url"`
-	Password string `mapstructure:"password"`
+	BaseURL       string `mapstructure:"base_url"`
+	Password      string `mapstructure:"password"`
+	WorkspacePath string `mapstructure:"workspace_path"`
 }
 
 // BaaSConfig 描述 BaaS 服务层的容量与运行目录配置。
@@ -154,19 +187,20 @@ func setDefaults(v *viper.Viper) {
 	// 应用基础默认值。
 	v.SetDefault("app.name", "smart-home-system")
 	v.SetDefault("app.env", "dev")
-	v.SetDefault("app.public_base_url", "http://localhost:8080")
+	v.SetDefault("app.public_base_url", "http://localhost:8081")
 
 	// HTTP 服务默认值。
 	v.SetDefault("http.host", "0.0.0.0")
-	v.SetDefault("http.port", 8080)
+	v.SetDefault("http.port", 8082)
 	v.SetDefault("http.read_timeout", "10s")
 	v.SetDefault("http.write_timeout", "10s")
 	v.SetDefault("http.idle_timeout", "60s")
 	v.SetDefault("http.shutdown_timeout", "10s")
 
 	// 在线 IDE 默认值。
-	v.SetDefault("ide.base_url", "http://42.240.132.79:8443")
-	v.SetDefault("ide.password", "root@2025")
+	v.SetDefault("ide.base_url", "")
+	v.SetDefault("ide.password", "")
+	v.SetDefault("ide.workspace_path", "/home/coder/project/ide-workspace")
 
 	// BaaS 服务层默认值。
 	v.SetDefault("baas.database_capacity_gb", 10)
@@ -175,6 +209,29 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("baas.minio.access_key", "minioadmin")
 	v.SetDefault("baas.minio.secret_key", "change_me")
 	v.SetDefault("baas.minio.use_ssl", false)
+
+	// Home Assistant 地址和实体筛选保存在网关业务配置中，长期令牌仅允许后端环境变量注入。
+	v.SetDefault("home_assistant.token", "")
+	v.SetDefault("home_assistant.request_timeout", "5s")
+	v.SetDefault("home_assistant.confirmation_timeout", "10s")
+
+	// MQTT 默认关闭；本地开发脚本会在 EMQX 容器就绪后通过环境变量开启。
+	v.SetDefault("mqtt.enabled", false)
+	v.SetDefault("mqtt.broker_url", "tcp://127.0.0.1:1883")
+	v.SetDefault("mqtt.client_id", "smart-home-system-backend")
+	v.SetDefault("mqtt.username", "")
+	v.SetDefault("mqtt.password", "")
+	v.SetDefault("mqtt.connect_timeout", "5s")
+	v.SetDefault("mqtt.operation_timeout", "3s")
+
+	// InfluxDB 默认关闭；开启后作为真实时序归档，MySQL 继续承担权限查询索引。
+	v.SetDefault("influxdb.enabled", false)
+	v.SetDefault("influxdb.url", "http://127.0.0.1:8086")
+	v.SetDefault("influxdb.token", "")
+	v.SetDefault("influxdb.org", "smart-home-system")
+	v.SetDefault("influxdb.bucket", "telemetry")
+	v.SetDefault("influxdb.retention_days", 180)
+	v.SetDefault("influxdb.request_timeout", "5s")
 
 	// WebSocket 默认值。
 	v.SetDefault("websocket.device_status_path", "/api/v1/ws/device-status")
@@ -299,6 +356,27 @@ func validate(cfg *Config) error {
 	// MinIO SecretKey 不能为空，否则对象存储鉴权会失败。
 	if strings.TrimSpace(cfg.BaaS.MinIO.SecretKey) == "" {
 		return fmt.Errorf("BaaS MinIO SecretKey 不能为空")
+	}
+
+	// 显式开启 MQTT 时必须提供 Broker 地址，避免页面错误显示为可执行。
+	if cfg.MQTT.Enabled && strings.TrimSpace(cfg.MQTT.BrokerURL) == "" {
+		return fmt.Errorf("MQTT Broker 地址不能为空")
+	}
+
+	// 显式开启 InfluxDB 时必须具备完整连接信息和不少于 180 天的保留期限。
+	if cfg.InfluxDB.Enabled {
+		if strings.TrimSpace(cfg.InfluxDB.URL) == "" {
+			return fmt.Errorf("InfluxDB 地址不能为空")
+		}
+		if strings.TrimSpace(cfg.InfluxDB.Token) == "" {
+			return fmt.Errorf("InfluxDB Token 不能为空")
+		}
+		if strings.TrimSpace(cfg.InfluxDB.Org) == "" || strings.TrimSpace(cfg.InfluxDB.Bucket) == "" {
+			return fmt.Errorf("InfluxDB 组织和 Bucket 不能为空")
+		}
+		if cfg.InfluxDB.RetentionDays < 180 {
+			return fmt.Errorf("InfluxDB 数据保留期限不能少于 180 天")
+		}
 	}
 
 	return nil

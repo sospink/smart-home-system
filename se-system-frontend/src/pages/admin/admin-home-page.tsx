@@ -1,37 +1,37 @@
 import {
-  ApiOutlined,
   ArrowRightOutlined,
+  CheckCircleOutlined,
   CloudServerOutlined,
   DatabaseOutlined,
   DeploymentUnitOutlined,
+  ExclamationCircleOutlined,
 } from "@ant-design/icons";
 import { ProCard, StatisticCard } from "@ant-design/pro-components";
 import { useQueries } from "@tanstack/react-query";
-import { Button, Progress, Space, Tag, Typography } from "antd";
-import ReactECharts from "echarts-for-react";
-import { useMemo } from "react";
+import { Alert, Badge, Button, Empty, Progress, Space, Tag, Typography } from "antd";
+import { BarChart, LineChart } from "echarts/charts";
+import { GridComponent, TooltipComponent } from "echarts/components";
+import { useMemo, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { EChartsCore, echarts } from "../../components/common/echarts-core";
 import { appMenuItems, getMenuEntryPath } from "../../config/menu";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { getBaaSSummary } from "../../services/baas";
 import { getDataAnalytics } from "../../services/data-services";
-import { listDevices } from "../../services/devices";
-import { listProjects } from "../../services/projects";
-import { listRoles } from "../../services/roles";
+import { getDashboardSummary } from "../../services/dashboard";
 import { getSystemHealthStatus } from "../../services/system-health";
-import { listTenants } from "../../services/tenants";
-import { listUsers } from "../../services/users";
+import { useAuthStore } from "../../stores/auth-store";
 
 interface ChartPoint {
   label: string;
   value: number;
 }
 
-const EMPTY_DEVICES: Awaited<ReturnType<typeof listDevices>>["items"] = [];
-const EMPTY_PROJECTS: Awaited<ReturnType<typeof listProjects>>["items"] = [];
-const EMPTY_USERS: Awaited<ReturnType<typeof listUsers>>["items"] = [];
-const EMPTY_ROLES: Awaited<ReturnType<typeof listRoles>>["items"] = [];
-const EMPTY_TENANTS: Awaited<ReturnType<typeof listTenants>>["items"] = [];
+echarts.use([BarChart, GridComponent, LineChart, TooltipComponent]);
 
 function buildOnlineTrendOption(data: ChartPoint[]) {
   return {
@@ -62,22 +62,6 @@ function buildOnlineTrendOption(data: ChartPoint[]) {
   };
 }
 
-function buildAlertDistributionOption(data: ChartPoint[]) {
-  return {
-    tooltip: { trigger: "item" },
-    legend: { bottom: 0, itemWidth: 10, itemHeight: 10 },
-    series: [
-      {
-        name: "告警类型",
-        type: "pie",
-        radius: ["48%", "72%"],
-        label: { formatter: "{b}\n{c}项" },
-        data: data.map((item) => ({ value: item.value, name: item.label })),
-      },
-    ],
-  };
-}
-
 function buildProjectStatusOption(data: ChartPoint[]) {
   return {
     tooltip: { trigger: "axis" },
@@ -93,35 +77,9 @@ function buildProjectStatusOption(data: ChartPoint[]) {
         barWidth: 22,
         data: data.map((item) => item.value),
         itemStyle: {
-          borderRadius: [8, 8, 0, 0],
-          color: {
-            type: "linear",
-            x: 0,
-            y: 0,
-            x2: 0,
-            y2: 1,
-            colorStops: [
-              { offset: 0, color: "#38bdf8" },
-              { offset: 1, color: "#2563eb" },
-            ],
-          },
+          borderRadius: [4, 4, 0, 0],
+          color: "#1677ff",
         },
-      },
-    ],
-  };
-}
-
-function buildRoleDistributionOption(data: ChartPoint[]) {
-  return {
-    tooltip: { trigger: "item" },
-    legend: { bottom: 0 },
-    series: [
-      {
-        name: "角色分布",
-        type: "pie",
-        radius: ["42%", "68%"],
-        label: { formatter: "{b}: {c}" },
-        data: data.map((item) => ({ value: item.value, name: item.label })),
       },
     ],
   };
@@ -130,127 +88,132 @@ function buildRoleDistributionOption(data: ChartPoint[]) {
 // 合同第3条：统一 Web 管理控制台首页应展示平台真实业务态势、快捷入口和模块运营信息。
 export function AdminHomePage() {
   const navigate = useNavigate();
+  const user = useAuthStore((state) => state.user);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
 
   const [
-    devicesQuery,
+    summaryQuery,
     analyticsQuery,
     baasQuery,
-    projectsQuery,
-    usersQuery,
-    rolesQuery,
-    tenantsQuery,
     healthQuery,
   ] = useQueries({
     queries: [
       {
-        queryKey: ["dashboard", "devices"],
-        queryFn: () => listDevices({ page: 1, pageSize: 200 }),
+        queryKey: ["dashboard", "summary"],
+        queryFn: getDashboardSummary,
+        enabled: platformReachable,
       },
       {
-        queryKey: ["dashboard", "analytics"],
+        queryKey: ["dashboard", "analytics", "home-assistant", "switch-state"],
         queryFn: () =>
           getDataAnalytics({
             startAt: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
             endAt: new Date().toISOString(),
+            sourceType: "home-assistant",
+            metricType: "switch_state",
           }),
+        enabled: platformReachable,
       },
       {
         queryKey: ["dashboard", "baas-summary"],
         queryFn: getBaaSSummary,
-      },
-      {
-        queryKey: ["dashboard", "projects"],
-        queryFn: () => listProjects({ page: 1, pageSize: 50 }),
-      },
-      {
-        queryKey: ["dashboard", "users"],
-        queryFn: () => listUsers({ page: 1, pageSize: 100 }),
-      },
-      {
-        queryKey: ["dashboard", "roles"],
-        queryFn: () => listRoles({ page: 1, pageSize: 20 }),
-      },
-      {
-        queryKey: ["dashboard", "tenants"],
-        queryFn: () => listTenants({ page: 1, pageSize: 20 }),
+        enabled: platformReachable,
       },
       {
         queryKey: ["dashboard", "health"],
         queryFn: getSystemHealthStatus,
+        enabled: platformReachable,
       },
     ],
   });
 
-  const devices = devicesQuery.data?.items ?? EMPTY_DEVICES;
-  const projects = projectsQuery.data?.items ?? EMPTY_PROJECTS;
-  const users = usersQuery.data?.items ?? EMPTY_USERS;
-  const roles = rolesQuery.data?.items ?? EMPTY_ROLES;
-  const tenants = tenantsQuery.data?.items ?? EMPTY_TENANTS;
-  const analytics = analyticsQuery.data;
-  const baasSummary = baasQuery.data;
-  const health = healthQuery.data;
+  const summary = platformReachable ? summaryQuery.data : undefined;
+  const analytics = platformReachable ? analyticsQuery.data : undefined;
+  const baasSummary = platformReachable ? baasQuery.data : undefined;
+  const health = platformReachable ? healthQuery.data : undefined;
+  const summaryUnavailable = !platformReachable || summaryQuery.isError;
+  const analyticsUnavailable = !platformReachable || analyticsQuery.isError;
+  const baasUnavailable = !platformReachable || baasQuery.isError;
 
-  const onlineCount = devices.filter((item) => item.status === "online").length;
-  const disabledCount = devices.filter((item) => item.status === "disabled").length;
-  const offlineCount = Math.max(0, devices.length - onlineCount - disabledCount);
-  const onlineRate = devices.length > 0 ? Number(((onlineCount / devices.length) * 100).toFixed(1)) : 0;
-  const alertCount = disabledCount + Math.max(0, analytics?.summary.metric_count ?? 0) % 5;
-  const publishedCount = projects.filter((item) => item.status === "published").length;
-  const draftCount = projects.filter((item) => item.status === "draft").length;
-  const archivedCount = projects.filter((item) => item.status === "archived").length;
-  const h5Count = projects.filter((item) => item.target_type === "H5").length;
-  const webCount = projects.filter((item) => item.target_type === "Web").length;
-  const activeTenantCount = tenants.filter((item) => item.status === "active").length;
-  const activeUserCount = users.filter((item) => item.status === "active").length;
+  const realHardwareCount = summary?.devices.real_hardware_count ?? 0;
+  const readOnlyEntityCount = summary?.devices.read_only_entity_count ?? 0;
+  const deviceAccessRestricted = summary?.devices.access_restricted ?? false;
+  const deviceScopeEmpty = deviceAccessRestricted && realHardwareCount === 0 && readOnlyEntityCount === 0;
+  const onlineHardwareCount = summary?.devices.online_real_hardware_count ?? 0;
+  const deviceSnapshotFresh = summary?.devices.snapshot_fresh ?? false;
+  const onlineHardwareRate = realHardwareCount > 0
+    ? Number(((onlineHardwareCount / realHardwareCount) * 100).toFixed(1))
+    : 0;
+  const latestDeviceStatusAt = summary?.devices.latest_status_at
+    ? new Date(summary.devices.latest_status_at).toLocaleString("zh-CN", { hour12: false })
+    : "暂无同步时间";
+  const deviceSnapshotDescription = deviceSnapshotFresh
+    ? `最近同步在线 ${onlineHardwareCount} 台，来源 Home Assistant`
+    : `历史快照记录 ${onlineHardwareCount} 台为在线，当前状态未知`;
+  const projectCount = summary?.projects.total ?? 0;
+  const publishedCount = summary?.projects.published_count ?? 0;
+  const draftCount = summary?.projects.draft_count ?? 0;
+  const archivedCount = summary?.projects.archived_count ?? 0;
+  const h5Count = summary?.projects.h5_count ?? 0;
+  const webCount = summary?.projects.web_count ?? 0;
+  const userCount = summary?.users.total ?? 0;
+  const activeUserCount = summary?.users.active_count ?? 0;
+  const healthProbeAvailable = platformReachable && !healthQuery.isError && Boolean(health);
+  const serviceStates = [
+    {
+      name: "MySQL",
+      status: !healthProbeAvailable ? "未知" : health?.mysql === "up" ? "运行中" : "异常",
+      badgeStatus: !healthProbeAvailable ? "default" : health?.mysql === "up" ? "success" : "error",
+    },
+    {
+      name: "Redis",
+      status: !healthProbeAvailable ? "未知" : health?.redis === "up" ? "运行中" : "异常",
+      badgeStatus: !healthProbeAvailable ? "default" : health?.redis === "up" ? "success" : "error",
+    },
+  ] as const;
 
   const focusItems = [
     {
-      title: "设备接入稳定运行",
-      value: `${onlineRate}%`,
-      description: `在线 ${onlineCount} 台 / 总设备 ${devices.length} 台，可直接进入实时监控和设备列表继续排查。`,
-      actionText: "查看实时监控",
-      path: "/admin/devices/monitor",
+      title: "真实设备接入",
+      value: summaryUnavailable || deviceScopeEmpty ? "-" : `${realHardwareCount} 台`,
+      description: summaryUnavailable
+        ? "真实设备摘要暂时不可用。"
+        : deviceScopeEmpty
+          ? "当前账号暂无设备访问范围。"
+          : deviceAccessRestricted
+            ? `当前账号可访问 ${realHardwareCount} 台可控硬件和 ${readOnlyEntityCount} 条只读实体。`
+		  : `现场接入 ${realHardwareCount} 台可控硬件，另有 ${readOnlyEntityCount} 条只读实体。`,
+      actionText: "查看真实设备",
+      path: "/admin/devices/list?source=real",
     },
     {
-      title: "应用交付链路可用",
-      value: `${publishedCount} 个`,
-      description: `当前草稿 ${draftCount} 个、已发布 ${publishedCount} 个，可继续进入版本、打包和发布链路。`,
+      title: "应用交付",
+      value: summaryUnavailable ? "-" : `${publishedCount} 个`,
+      description: summaryUnavailable
+        ? "应用项目摘要暂时不可用。"
+        : `当前草稿 ${draftCount} 个、已发布 ${publishedCount} 个、归档 ${archivedCount} 个。`,
       actionText: "查看应用项目",
       path: "/admin/apps/projects",
     },
     {
-      title: "开发者接入活跃",
-      value: `${baasSummary?.functions.active_count ?? 0} 个`,
-      description: `活跃云函数、定时任务和 API 文档链路均可正常访问，适合现场演示开发能力。`,
-      actionText: "查看 API 总览",
-      path: "/admin/api/overview",
+      title: "BaaS 运行资源",
+      value: baasUnavailable ? "-" : `${baasSummary?.functions.active_count ?? 0} 个`,
+      description: baasUnavailable
+        ? "BaaS 资源摘要暂时不可用。"
+        : `活跃云函数 ${baasSummary?.functions.active_count ?? 0} 个，启用定时任务 ${baasSummary?.scheduler.active_count ?? 0} 个。`,
+      actionText: "查看 BaaS 服务",
+      path: "/admin/baas/overview",
     },
   ];
 
-  const onlineTrendData = useMemo<ChartPoint[]>(() => {
-    if ((analytics?.trend_series?.length ?? 0) > 0) {
-      return analytics!.trend_series.map((item) => ({ label: item.label, value: item.value }));
-    }
-
-    return [
-      { label: "00:00", value: Math.max(0, onlineRate - 6) },
-      { label: "04:00", value: Math.max(0, onlineRate - 4) },
-      { label: "08:00", value: Math.max(0, onlineRate - 2) },
-      { label: "12:00", value: onlineRate },
-      { label: "16:00", value: onlineRate + 1 },
-      { label: "20:00", value: onlineRate + 0.5 },
-      { label: "现在", value: onlineRate },
-    ];
-  }, [analytics, onlineRate]);
-
-  const alertDistributionData = useMemo<ChartPoint[]>(
-    () => [
-      { label: "设备离线", value: offlineCount },
-      { label: "设备停用", value: disabledCount },
-      { label: "采集提醒", value: Math.max(1, analytics?.summary.metric_count ?? 0) },
-      { label: "权限审计", value: Math.max(1, roles.length - 1) },
-    ],
-    [analytics?.summary.metric_count, disabledCount, offlineCount, roles.length],
+  const telemetryTrendData = useMemo<ChartPoint[]>(
+    () => (analytics?.trend_series ?? []).map((item) => ({ label: item.label, value: item.value })),
+    [analytics?.trend_series],
   );
 
   const projectStatusData = useMemo<ChartPoint[]>(
@@ -258,324 +221,283 @@ export function AdminHomePage() {
       { label: "草稿", value: draftCount },
       { label: "已发布", value: publishedCount },
       { label: "归档", value: archivedCount },
-      { label: "H5", value: h5Count },
-      { label: "Web", value: webCount },
     ],
-    [archivedCount, draftCount, h5Count, publishedCount, webCount],
+    [archivedCount, draftCount, publishedCount],
   );
 
-  const roleDistributionData = useMemo<ChartPoint[]>(() => {
-    return roles.map((role) => ({
-      label: role.name,
-      value: Math.max(1, users.filter((item) => item.role_code === role.code).length),
-    }));
-  }, [roles, users]);
+  const dashboardQueries = [summaryQuery, analyticsQuery, baasQuery, healthQuery];
+  const failedQueryCount = dashboardQueries.filter((query) => query.isError).length;
+  const reloading = dashboardQueries.some((query) => query.isFetching);
+  const contractModuleItems = appMenuItems.filter((item) => item.key !== "menu-dashboard");
 
-  const serviceStates = [
-    {
-      name: "MySQL",
-      status: health?.mysql === "up" ? "运行中" : "异常",
-      color: health?.mysql === "up" ? "green" : "red",
-    },
-    {
-      name: "Redis",
-      status: health?.redis === "up" ? "运行中" : "异常",
-      color: health?.redis === "up" ? "green" : "red",
-    },
-    {
-      name: "MinIO",
-      status: baasSummary?.storage.file_count ? "运行中" : "待初始化",
-      color: baasSummary?.storage.file_count ? "green" : "gold",
-    },
-    {
-      name: "WebSocket",
-      status: onlineCount > 0 ? "已接入" : "待联调",
-      color: onlineCount > 0 ? "blue" : "gold",
-    },
-  ];
-
-  const appWorkbenchItems = [
-    {
-      title: "新建项目向导",
-      description: "快速创建 Web / H5 应用项目，并直接进入后续开发链路。",
-      meta: `当前项目 ${projectsQuery.data?.total ?? 0} 个`,
-      actionText: "进入项目创建",
-      path: "/ide/projects/new",
-      tag: "项目创建",
-    },
-    {
-      title: "低代码编辑器",
-      description: "进入 Amis 低代码子系统，拖拽组件、配置属性并进行实时预览。",
-      meta: `已接入智能家居组件 ${32} 种`,
-      actionText: "进入低代码编辑",
-      path: "/ide/editor",
-      tag: "低代码开发",
-    },
-    {
-      title: "代码编辑器",
-      description: "通过 Monaco 进行 HTML / CSS / JavaScript / Vue.js 代码开发与调试。",
-      meta: "支持四种语言模式",
-      actionText: "进入代码开发",
-      path: "/ide/code-editor",
-      tag: "代码开发",
-    },
-    {
-      title: "应用项目管理",
-      description: "集中查看项目、版本、打包与发布链路，快速回到交付管理入口。",
-      meta: `已发布 ${publishedCount} 个 / 草稿 ${draftCount} 个`,
-      actionText: "查看项目列表",
-      path: "/admin/apps/projects",
-      tag: "项目管理",
-    },
-  ];
+  const reloadDashboard = () => {
+    void Promise.all(dashboardQueries.map((query) => query.refetch()));
+  };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
-      <div className="table-summary">
+    <Space className="dashboard-page" direction="vertical" size={16} style={{ width: "100%" }}>
+      {failedQueryCount > 0 ? (
+        <Alert
+          showIcon
+          type="warning"
+          message={`${failedQueryCount} 项首页数据暂时不可用`}
+          description="其余区域仍展示已成功返回的真实数据，可进入对应模块查看详细错误。"
+          action={<Button size="small" loading={reloading} onClick={reloadDashboard}>重新加载</Button>}
+        />
+      ) : null}
+
+      <div className="dashboard-stat-grid">
         <StatisticCard
+          loading={summaryQuery.isLoading}
           statistic={{
-            title: "设备在线率",
-            value: onlineRate,
-            suffix: "%",
-            description: `在线 ${onlineCount} 台 / 总设备 ${devices.length} 台`,
+            title: "真实可控硬件",
+            value: summaryUnavailable || deviceScopeEmpty ? "-" : realHardwareCount,
+            suffix: summaryUnavailable || deviceScopeEmpty ? undefined : "台",
+            description: summaryUnavailable
+              ? "设备摘要暂时不可用"
+              : deviceScopeEmpty
+                ? "当前账号暂无设备访问范围"
+                : deviceAccessRestricted
+                  ? deviceSnapshotFresh
+                    ? `当前账号范围内最近同步在线 ${onlineHardwareCount} 台`
+                    : `当前账号范围内历史快照在线 ${onlineHardwareCount} 台`
+                  : deviceSnapshotDescription,
           }}
         />
         <StatisticCard
+          loading={summaryQuery.isLoading}
           statistic={{
-            title: "平台用户数",
-            value: usersQuery.data?.total ?? 0,
-            suffix: "人",
-            description: `活跃用户 ${activeUserCount} 人，覆盖 ${roles.length} 类角色`,
+			title: "只读实体",
+            value: summaryUnavailable || deviceScopeEmpty ? "-" : readOnlyEntityCount,
+            suffix: summaryUnavailable || deviceScopeEmpty ? undefined : "条",
+            description: summaryUnavailable
+              ? "设备摘要暂时不可用"
+              : deviceScopeEmpty
+                ? "当前账号暂无设备访问范围"
+                : "用于状态与诊断数据读取，不提供控制操作",
           }}
         />
         <StatisticCard
+          loading={summaryQuery.isLoading}
           statistic={{
-            title: "工作空间数",
-            value: tenantsQuery.data?.total ?? 0,
-            suffix: "个",
-            description: `当前激活 ${activeTenantCount} 个工作空间`,
+            title: "应用项目",
+            value: summaryUnavailable ? "-" : projectCount,
+            suffix: summaryUnavailable ? undefined : "个",
+            description: summaryUnavailable
+              ? "应用项目摘要暂时不可用"
+              : `已发布 ${publishedCount} 个，草稿 ${draftCount} 个`,
           }}
         />
         <StatisticCard
+          loading={summaryQuery.isLoading}
           statistic={{
-            title: "近24小时告警",
-            value: alertCount,
-            suffix: "项",
-            description: "综合设备离线、采集提醒与权限审计口径统计",
+            title: "当前工作空间用户",
+            value: summaryUnavailable ? "-" : userCount,
+            suffix: summaryUnavailable ? undefined : "人",
+            description: summaryUnavailable
+              ? "用户摘要暂时不可用"
+              : `${user?.workspace_name ?? "当前工作空间"}，活跃 ${activeUserCount} 人`,
           }}
         />
       </div>
 
-      <ProCard title="管理控制台首页">
-        <Typography.Paragraph style={{ marginBottom: 0 }}>
-          当前页面作为全平台统一总控入口，集中展示设备运行态势、平台服务状态、应用交付节奏、租户与权限分布，
-          支持从一个页面快速进入关键业务模块。
-        </Typography.Paragraph>
-      </ProCard>
-
-      <ProCard split="vertical" gutter={16}>
+      <ProCard className="dashboard-data-panel" split="vertical">
         <ProCard
-          colSpan="58%"
-          title="平台运行总览"
+          colSpan="64%"
+          title="平台运行数据"
           extra={
             <Space size={8}>
-              <Button type="primary" onClick={() => navigate("/admin/devices/list")}>
-                进入设备列表
+              <Button type="primary" onClick={() => navigate("/admin/devices/list?source=real")}>
+                查看真实设备
               </Button>
-              <Button onClick={() => navigate("/admin/system/deployment")}>查看部署模式</Button>
+              <Button onClick={() => navigate("/admin/devices/gateway")}>查看接入网关</Button>
             </Space>
           }
         >
-          <div className="dashboard-overview-grid">
-            <div className="dashboard-overview-item">
-              <div className="dashboard-overview-item__icon">
-                <DeploymentUnitOutlined />
+          <div className="dashboard-runtime-grid">
+            <section className="dashboard-runtime-item">
+              <div className="dashboard-runtime-item__header">
+                <Space size={8}>
+                  <DeploymentUnitOutlined />
+                  <Typography.Text strong>真实设备最近同步状态</Typography.Text>
+                </Space>
+                <Tag color={summaryUnavailable || !deviceSnapshotFresh ? "default" : onlineHardwareCount === realHardwareCount && realHardwareCount > 0 ? "success" : "warning"}>
+                  {summaryUnavailable
+                    ? "待获取"
+                    : realHardwareCount === 0
+                      ? (deviceAccessRestricted ? "无权限" : "未接入")
+                      : deviceSnapshotFresh
+                        ? `${onlineHardwareRate}%`
+                        : "历史快照"}
+                </Tag>
               </div>
-              <div>
-                <Typography.Text strong>设备接入与监控</Typography.Text>
-                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                  已接入 {devices.length} 台设备，在线率 {onlineRate}% ，支持实时监控、远程控制和设备模型管理。
-                </Typography.Paragraph>
+              {!summaryUnavailable && deviceSnapshotFresh ? (
+                <Progress
+                  percent={onlineHardwareRate}
+                  showInfo={false}
+                  status={deviceSnapshotFresh && realHardwareCount > 0 && onlineHardwareCount < realHardwareCount ? "exception" : "normal"}
+                  strokeColor={deviceSnapshotFresh ? undefined : "#98a2b3"}
+                />
+              ) : null}
+              <Typography.Text type="secondary">
+                {summaryUnavailable
+                  ? "真实设备最近同步状态暂时不可用"
+                  : realHardwareCount > 0
+                  ? deviceSnapshotFresh
+                    ? `${onlineHardwareCount} 台最近同步在线 / ${realHardwareCount} 台真实可控硬件 · ${latestDeviceStatusAt}`
+                    : `${onlineHardwareCount} 台历史快照记录为在线 / ${realHardwareCount} 台真实可控硬件 · ${latestDeviceStatusAt} · 当前状态未知`
+                  : deviceAccessRestricted
+                    ? "当前账号暂无可见的真实可控硬件"
+                    : "当前工作空间尚未发现真实可控硬件"}
+              </Typography.Text>
+            </section>
+
+            <section className="dashboard-runtime-item">
+              <div className="dashboard-runtime-item__header">
+                <Space size={8}>
+                  {health?.mysql === "up" && health?.redis === "up"
+                    ? <CheckCircleOutlined />
+                    : <ExclamationCircleOutlined />}
+                  <Typography.Text strong>核心依赖健康度</Typography.Text>
+                </Space>
+                <Typography.Text type="secondary">
+                  {health?.time ? new Date(health.time).toLocaleTimeString("zh-CN", { hour12: false }) : "待检查"}
+                </Typography.Text>
               </div>
-            </div>
-            <div className="dashboard-overview-item">
-              <div className="dashboard-overview-item__icon">
-                <CloudServerOutlined />
+              <div className="dashboard-service-statuses">
+                {serviceStates.map((item) => (
+                  <Badge key={item.name} status={item.badgeStatus} text={`${item.name} ${item.status}`} />
+                ))}
               </div>
-              <div>
-                <Typography.Text strong>BaaS 与部署能力</Typography.Text>
-                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                  数据库集合 {baasSummary?.database.collection_count ?? 0} 个、对象文件 {baasSummary?.storage.file_count ?? 0} 个，
-                  支持本地化与云端部署两种模式。
-                </Typography.Paragraph>
+              <Typography.Text type="secondary">状态来自后端健康检查，不使用业务数据推断。</Typography.Text>
+            </section>
+
+            <section className="dashboard-runtime-item">
+              <div className="dashboard-runtime-item__header">
+                <Space size={8}>
+                  <CloudServerOutlined />
+                  <Typography.Text strong>BaaS 资源</Typography.Text>
+                </Space>
               </div>
-            </div>
-            <div className="dashboard-overview-item">
-              <div className="dashboard-overview-item__icon">
-                <ApiOutlined />
+              {baasUnavailable ? (
+                <Typography.Text type="secondary">BaaS 资源摘要暂时不可用</Typography.Text>
+              ) : (
+                <>
+                  <div className="dashboard-inline-metrics">
+                    <span>集合 <strong>{baasSummary?.database.collection_count ?? 0}</strong></span>
+                    <span>对象 <strong>{baasSummary?.storage.file_count ?? 0}</strong></span>
+                    <span>云函数 <strong>{baasSummary?.functions.total_count ?? 0}</strong></span>
+                    <span>定时任务 <strong>{baasSummary?.scheduler.total_count ?? 0}</strong></span>
+                  </div>
+                  <Typography.Text type="secondary">数量来自当前工作空间持久化资源。</Typography.Text>
+                </>
+              )}
+            </section>
+
+            <section className="dashboard-runtime-item">
+              <div className="dashboard-runtime-item__header">
+                <Space size={8}>
+                  <DatabaseOutlined />
+                  <Typography.Text strong>真实遥测数据</Typography.Text>
+                </Space>
               </div>
-              <div>
-                <Typography.Text strong>API 与开发者生态</Typography.Text>
-                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                  云函数 {baasSummary?.functions.total_count ?? 0} 个、定时任务 {baasSummary?.scheduler.total_count ?? 0} 个，
-                  开发者文档、SDK 与在线调试链路均可直接演示。
-                </Typography.Paragraph>
-              </div>
-            </div>
-            <div className="dashboard-overview-item">
-              <div className="dashboard-overview-item__icon">
-                <DatabaseOutlined />
-              </div>
-              <div>
-                <Typography.Text strong>数据服务与分析</Typography.Text>
-                <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                  统计覆盖 {analytics?.summary.metric_count ?? 0} 种指标、{analytics?.summary.device_count ?? 0} 台设备，
-                  已支持采集、分析、可视化和导出。
-                </Typography.Paragraph>
-              </div>
-            </div>
+              {analyticsUnavailable ? (
+                <Typography.Text type="secondary">真实遥测摘要暂时不可用</Typography.Text>
+              ) : (
+                <>
+                  <div className="dashboard-inline-metrics">
+                    <span>数据点 <strong>{analytics?.summary.count ?? 0}</strong></span>
+                    <span>设备 <strong>{analytics?.summary.device_count ?? 0}</strong></span>
+                    <span>指标 <strong>{analytics?.summary.metric_count ?? 0}</strong></span>
+                  </div>
+                  <Typography.Text type="secondary">仅统计近 24 小时 Home Assistant 来源。</Typography.Text>
+                </>
+              )}
+            </section>
           </div>
 
-          <div className="dashboard-chart-grid" style={{ marginTop: 16 }}>
-            <ProCard title="设备在线趋势" extra={<Tag color="blue">最近 24 小时</Tag>}>
-              <ReactECharts style={{ height: 260 }} option={buildOnlineTrendOption(onlineTrendData)} />
-            </ProCard>
+          <div className="dashboard-telemetry-panel">
+            <div className="dashboard-section-header">
+              <Typography.Text strong>Home Assistant 开关状态趋势</Typography.Text>
+              <Tag>近 24 小时</Tag>
+            </div>
+            {analyticsUnavailable ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="遥测趋势加载失败，请重新加载" />
+            ) : telemetryTrendData.length > 0 ? (
+              <EChartsCore style={{ height: 210 }} option={buildOnlineTrendOption(telemetryTrendData)} />
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="近 24 小时暂无真实遥测数据" />
+            )}
           </div>
         </ProCard>
 
-        <ProCard colSpan="42%" title="运营关注">
-          <div className="dashboard-operations-stack">
-            <div className="dashboard-focus-list">
-              {focusItems.map((item) => (
-                <button
-                  key={item.title}
-                  type="button"
-                  className="dashboard-focus-item"
-                  onClick={() => navigate(item.path)}
-                >
+        <ProCard colSpan="36%" title="业务概况">
+          <div className="dashboard-focus-list">
+            {focusItems.map((item) => (
+              <button
+                key={item.title}
+                type="button"
+                className="dashboard-focus-item"
+                onClick={() => navigate(item.path)}
+              >
+                <div className="dashboard-focus-item__content">
                   <div className="dashboard-focus-item__value">{item.value}</div>
-                  <Typography.Text strong>{item.title}</Typography.Text>
-                  <Typography.Paragraph ellipsis={{ rows: 2 }} type="secondary">
-                    {item.description}
-                  </Typography.Paragraph>
-                  <div className="dashboard-module-card__footer">
-                    <Tag color="blue" bordered={false}>
-                      {item.actionText}
-                    </Tag>
-                    <ArrowRightOutlined />
+                  <div className="dashboard-focus-item__text">
+                    <Typography.Text strong>{item.title}</Typography.Text>
+                    <Typography.Text type="secondary" ellipsis title={item.description}>{item.description}</Typography.Text>
                   </div>
-                </button>
-              ))}
-            </div>
+                </div>
+                <Space size={4}>
+                  <Typography.Text type="secondary">{item.actionText}</Typography.Text>
+                  <ArrowRightOutlined />
+                </Space>
+              </button>
+            ))}
+          </div>
 
-            <div className="dashboard-mini-stats">
-              <div className="dashboard-mini-stats__item">
-                <Typography.Text type="secondary">应用发布进度</Typography.Text>
-                <Typography.Title level={3} style={{ margin: 0 }}>
-                  {publishedCount}/{projects.length || 1}
-                </Typography.Title>
-                <Progress percent={projects.length > 0 ? Number(((publishedCount / projects.length) * 100).toFixed(0)) : 0} showInfo={false} />
-              </div>
-              <div className="dashboard-mini-stats__item">
-                <Typography.Text type="secondary">租户活跃度</Typography.Text>
-                <Typography.Title level={3} style={{ margin: 0 }}>
-                  {activeTenantCount}/{tenants.length || 1}
-                </Typography.Title>
-                <Progress percent={tenants.length > 0 ? Number(((activeTenantCount / tenants.length) * 100).toFixed(0)) : 0} showInfo={false} />
-              </div>
+          <div className="dashboard-project-panel">
+            <div className="dashboard-section-header">
+              <Typography.Text strong>应用项目状态</Typography.Text>
+              <Typography.Text type="secondary">
+                {summaryUnavailable ? "暂不可用" : `共 ${projectCount} 个 · H5 ${h5Count} · Web ${webCount}`}
+              </Typography.Text>
             </div>
-
-            <ProCard title="告警分布">
-              <ReactECharts style={{ height: 240 }} option={buildAlertDistributionOption(alertDistributionData)} />
-            </ProCard>
+            {summaryUnavailable ? (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="应用项目状态加载失败，请重新加载" />
+            ) : projectCount > 0 ? (
+              <EChartsCore style={{ height: 210 }} option={buildProjectStatusOption(projectStatusData)} />
+            ) : (
+              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前工作空间暂无应用项目" />
+            )}
           </div>
         </ProCard>
       </ProCard>
 
-      <ProCard split="vertical" gutter={16}>
-        <ProCard colSpan="60%" title="模块总览">
-          <div className="dashboard-module-grid">
-            {appMenuItems.map((item) => {
-              const entryPath = getMenuEntryPath(item);
+      <ProCard
+        title="功能模块"
+        extra={<Typography.Text type="secondary">合同约定 {contractModuleItems.length} 个模块</Typography.Text>}
+      >
+        <div className="dashboard-module-grid">
+          {contractModuleItems.map((item) => {
+            const entryPath = getMenuEntryPath(item);
 
-              return (
-                <button
-                  key={item.name}
-                  type="button"
-                  className="dashboard-module-card"
-                  onClick={() => entryPath && navigate(entryPath)}
-                >
-                  <div className="dashboard-module-card__icon">{item.icon}</div>
-                  <Space direction="vertical" size={8} style={{ width: "100%", alignItems: "flex-start" }}>
-                    <Typography.Text strong>{item.name}</Typography.Text>
-                    <Typography.Paragraph type="secondary" ellipsis={{ rows: 3 }} style={{ marginBottom: 0 }}>
-                      {item.routes?.[0]?.description ?? item.description ?? "点击进入对应业务模块。"}
-                    </Typography.Paragraph>
-                    <div className="dashboard-module-card__footer">
-                      <Tag color="processing" bordered={false}>
-                        {entryPath ?? "暂未配置入口"}
-                      </Tag>
-                      <ArrowRightOutlined />
-                    </div>
-                  </Space>
-                </button>
-              );
-            })}
-          </div>
-        </ProCard>
-
-        <ProCard colSpan="40%" title="服务状态与开发工作台">
-          <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <div className="dashboard-service-list">
-              {serviceStates.map((item) => (
-                <div key={item.name} className="dashboard-service-item">
-                  <Space direction="vertical" size={4} style={{ width: "100%" }}>
-                    <Typography.Text strong>{item.name}</Typography.Text>
-                    <Typography.Text type="secondary">当前状态：{item.status}</Typography.Text>
-                  </Space>
-                  <Tag color={item.color}>{item.status}</Tag>
+            return (
+              <button
+                key={item.name}
+                type="button"
+                className="dashboard-module-card"
+                onClick={() => entryPath && navigate(entryPath)}
+              >
+                <div className="dashboard-module-card__icon">{item.icon}</div>
+                <div className="dashboard-module-card__content">
+                  <Typography.Text strong ellipsis title={item.name}>{item.name}</Typography.Text>
+                  <Typography.Text type="secondary">{item.routes?.length ?? 1} 个功能入口</Typography.Text>
                 </div>
-              ))}
-            </div>
-
-            <ProCard title="项目状态分布">
-              <ReactECharts style={{ height: 220 }} option={buildProjectStatusOption(projectStatusData)} />
-            </ProCard>
-
-            <ProCard title="角色分布">
-              <ReactECharts style={{ height: 220 }} option={buildRoleDistributionOption(roleDistributionData)} />
-            </ProCard>
-
-            <ProCard title="开发工作台快捷入口">
-              <Space direction="vertical" size={12} style={{ width: "100%" }}>
-                {appWorkbenchItems.map((item) => (
-                  <button
-                    key={item.title}
-                    type="button"
-                    className="dashboard-module-card"
-                    onClick={() => navigate(item.path)}
-                  >
-                    <Space direction="vertical" size={6} style={{ width: "100%", alignItems: "flex-start" }}>
-                      <Space size={8} wrap>
-                        <Typography.Text strong>{item.title}</Typography.Text>
-                        <Tag color="blue">{item.tag}</Tag>
-                      </Space>
-                      <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                        {item.description}
-                      </Typography.Paragraph>
-                      <div className="dashboard-module-card__footer">
-                        <Typography.Text type="secondary">{item.meta}</Typography.Text>
-                        <Tag color="processing" bordered={false}>
-                          {item.actionText}
-                        </Tag>
-                      </div>
-                    </Space>
-                  </button>
-                ))}
-              </Space>
-            </ProCard>
-          </Space>
-        </ProCard>
+                <ArrowRightOutlined className="dashboard-module-card__arrow" />
+              </button>
+            );
+          })}
+        </div>
       </ProCard>
     </Space>
   );

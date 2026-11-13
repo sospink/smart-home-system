@@ -5,19 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"smart-home-system/se-system-backend/internal/model"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
+
+var amisRuntimeExpressionPattern = regexp.MustCompile(`\$\{runtime\.([a-zA-Z0-9_]+)\}`)
 
 // AppReleaseService 负责应用发布相关业务逻辑。
 type AppReleaseService struct {
 	db            *gorm.DB
+	redis         *redis.Client
 	publicBaseURL string
+	devices       *DeviceService
 }
 
 // AppReleaseListQuery 描述应用发布记录查询参数。
@@ -71,6 +77,7 @@ type H5PublishedPage struct {
 // AppReleaseItem 描述应用发布页表格需要展示的记录项。
 type AppReleaseItem struct {
 	ID            uint   `json:"id"`
+	TenantCode    string `json:"tenant_code"`
 	ProjectID     uint   `json:"project_id"`
 	ProjectName   string `json:"project_name"`
 	ReleaseCode   string `json:"release_code"`
@@ -99,10 +106,21 @@ type AppReleaseListResult struct {
 }
 
 // NewAppReleaseService 负责创建应用发布服务。
-func NewAppReleaseService(db *gorm.DB, publicBaseURL string) *AppReleaseService {
+func NewAppReleaseService(
+	db *gorm.DB,
+	redisClient *redis.Client,
+	publicBaseURL string,
+	deviceServices ...*DeviceService,
+) *AppReleaseService {
+	var deviceService *DeviceService
+	if len(deviceServices) > 0 {
+		deviceService = deviceServices[0]
+	}
 	return &AppReleaseService{
 		db:            db,
+		redis:         redisClient,
 		publicBaseURL: normalizePublicBaseURL(publicBaseURL),
+		devices:       deviceService,
 	}
 }
 
@@ -113,11 +131,21 @@ func (s *AppReleaseService) ListReleases(
 ) (*AppReleaseListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	if query.ProjectID > 0 {
+		if err := ensureProjectInTenant(ctx, s.db, tenantCode, query.ProjectID); err != nil {
+			return nil, err
+		}
+	}
 
 	dbQuery := s.db.WithContext(ctx).
 		Model(&model.AppRelease{}).
 		Preload("Project").
-		Preload("Package")
+		Preload("Package").
+		Where("tenant_code = ?", tenantCode)
 
 	if query.ProjectID > 0 {
 		dbQuery = dbQuery.Where("project_id = ?", query.ProjectID)
@@ -128,7 +156,7 @@ func (s *AppReleaseService) ListReleases(
 		dbQuery = dbQuery.Where("status = ?", status)
 	}
 
-	publishTarget := normalizePublishTarget(query.PublishTarget)
+	publishTarget := normalizePublishTargetFilter(query.PublishTarget)
 	if publishTarget != "" {
 		dbQuery = dbQuery.Where("publish_target = ?", publishTarget)
 	}
@@ -182,11 +210,19 @@ func (s *AppReleaseService) CreateRelease(
 	}
 
 	var createdRelease model.AppRelease
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	publishedBy, err := resolveAppOperatorName(ctx, s.db, tenantCode, input.PublishedBy)
+	if err != nil {
+		return nil, err
+	}
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var project model.AppProject
-		if err := tx.Where("id = ?", input.ProjectID).First(&project).Error; err != nil {
+		if err := tx.Where("id = ? AND tenant_code = ?", input.ProjectID, tenantCode).First(&project).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
-				return fmt.Errorf("应用项目不存在")
+				return newAccessError("当前工作空间下未找到目标应用项目")
 			}
 
 			return fmt.Errorf("查询应用项目失败: %w", err)
@@ -196,7 +232,7 @@ func (s *AppReleaseService) CreateRelease(
 		if input.PackageID != nil && *input.PackageID > 0 {
 			var appPackage model.AppPackage
 			if err := tx.
-				Where("id = ? AND project_id = ?", *input.PackageID, input.ProjectID).
+				Where("id = ? AND tenant_code = ? AND project_id = ?", *input.PackageID, tenantCode, input.ProjectID).
 				First(&appPackage).Error; err != nil {
 				if err == gorm.ErrRecordNotFound {
 					return fmt.Errorf("所选打包记录不存在")
@@ -209,13 +245,36 @@ func (s *AppReleaseService) CreateRelease(
 		} else {
 			var latestPackage model.AppPackage
 			if err := tx.
-				Where("project_id = ?", input.ProjectID).
+				Where("tenant_code = ? AND project_id = ?", tenantCode, input.ProjectID).
 				Order("created_at desc").
 				First(&latestPackage).Error; err == nil {
 				selectedPackage = &latestPackage
 			} else if err != gorm.ErrRecordNotFound {
 				return fmt.Errorf("查询最新打包记录失败: %w", err)
 			}
+		}
+		if selectedPackage == nil {
+			return fmt.Errorf("当前项目缺少可发布的打包记录，请先完成应用打包")
+		}
+		if selectedPackage.Status != "success" {
+			return fmt.Errorf("所选打包记录尚未成功，不能创建发布")
+		}
+		if selectedPackage.VersionID == nil {
+			return fmt.Errorf("打包记录缺少版本快照，无法发布")
+		}
+
+		var selectedVersion model.AppProjectVersion
+		if err := tx.
+			Where("id = ? AND tenant_code = ? AND project_id = ?", *selectedPackage.VersionID, tenantCode, project.ID).
+			First(&selectedVersion).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return fmt.Errorf("打包记录关联的应用版本不存在")
+			}
+
+			return fmt.Errorf("查询打包版本快照失败: %w", err)
+		}
+		if err := ensureVersionSnapshotHasSchema(selectedVersion); err != nil {
+			return err
 		}
 
 		publishTarget := normalizePublishTarget(input.PublishTarget)
@@ -235,6 +294,7 @@ func (s *AppReleaseService) CreateRelease(
 
 		now := time.Now()
 		createdRelease = model.AppRelease{
+			TenantCode:    tenantCode,
 			ProjectID:     project.ID,
 			PackageID:     packageID,
 			ReleaseCode:   releaseCode,
@@ -247,12 +307,17 @@ func (s *AppReleaseService) CreateRelease(
 			AccessURL:     accessURL,
 			Domain:        domain,
 			ShareURL:      shareURL,
-			PublishedBy:   normalizeProjectOwner(input.PublishedBy),
+			PublishedBy:   publishedBy,
 			Summary:       buildReleaseSummary(project.Name, publishTarget, environment, input.Summary),
 		}
 
 		if err := tx.Create(&createdRelease).Error; err != nil {
 			return fmt.Errorf("创建应用发布记录失败: %w", err)
+		}
+		if err := tx.Model(&model.AppPackage{}).
+			Where("id = ? AND tenant_code = ?", selectedPackage.ID, tenantCode).
+			Updates(map[string]any{"preview_url": accessURL, "qr_content": accessURL}).Error; err != nil {
+			return fmt.Errorf("回写应用打包预览地址失败: %w", err)
 		}
 
 		project.Status = "published"
@@ -271,7 +336,7 @@ func (s *AppReleaseService) CreateRelease(
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
 		Preload("Package").
-		Where("id = ?", createdRelease.ID).
+		Where("id = ? AND tenant_code = ?", createdRelease.ID, tenantCode).
 		First(&createdRelease).Error; err != nil {
 		return nil, fmt.Errorf("查询最新应用发布记录失败: %w", err)
 	}
@@ -292,18 +357,26 @@ func (s *AppReleaseService) QuickPublish(
 	var createdVersion model.AppProjectVersion
 	var createdPackage model.AppPackage
 	var createdRelease model.AppRelease
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	createdBy, err := resolveAppOperatorName(ctx, s.db, tenantCode, input.PublishedBy)
+	if err != nil {
+		return nil, err
+	}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var project model.AppProject
-		if err := tx.Where("id = ?", input.ProjectID).First(&project).Error; err != nil {
+		if err := tx.Where("id = ? AND tenant_code = ?", input.ProjectID, tenantCode).First(&project).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
-				return fmt.Errorf("应用项目不存在")
+				return newAccessError("当前工作空间下未找到目标应用项目")
 			}
 
 			return fmt.Errorf("查询应用项目失败: %w", err)
 		}
 
-		schemaJSON, err := s.resolveProjectSchemaJSON(tx, project, input.FallbackSchemaJSON, normalizeProjectOwner(input.PublishedBy))
+		schemaJSON, err := s.resolveProjectSchemaJSON(tx, project, input.FallbackSchemaJSON, createdBy)
 		if err != nil {
 			return err
 		}
@@ -319,18 +392,44 @@ func (s *AppReleaseService) QuickPublish(
 			return fmt.Errorf("更新项目当前版本失败: %w", err)
 		}
 
-		snapshotContent, err := marshalProjectVersionSnapshot(tx, project)
+		// 发布快照按服务端已验证的应用项目策略读取真实数据，避免继承发布人的全量权限。
+		projectContext := withProjectDeviceAccess(ctx, project.ID)
+		var accessScope *DeviceAccessScope
+		var runtimeDevices *DeviceService
+		if s.devices != nil {
+			transactionDevices := *s.devices
+			transactionDevices.db = tx
+			runtimeDevices = &transactionDevices
+			accessScope, err = transactionDevices.resolveDeviceAccessScope(
+				projectContext,
+				tenantCode,
+				deviceAccessLevelView,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		runtime, err := buildAmisDashboardRuntime(projectContext, tx, tenantCode, accessScope, runtimeDevices)
+		if err != nil {
+			return err
+		}
+		publishedSchemaJSON, err := freezeAmisRuntimeSchema(schemaJSON, runtime)
 		if err != nil {
 			return err
 		}
 
-		createdBy := normalizeProjectOwner(input.PublishedBy)
+		snapshotContent, err := marshalProjectVersionSnapshotWithSchema(tx, project, publishedSchemaJSON)
+		if err != nil {
+			return err
+		}
+
 		changeLog := strings.TrimSpace(input.Summary)
 		if changeLog == "" {
 			changeLog = "低代码编辑器一键发布生成版本快照"
 		}
 
 		createdVersion = model.AppProjectVersion{
+			TenantCode:  tenantCode,
 			ProjectID:   project.ID,
 			VersionCode: versionCode,
 			VersionName: fmt.Sprintf("%s 发布快照", versionCode),
@@ -346,9 +445,13 @@ func (s *AppReleaseService) QuickPublish(
 		targetType := normalizePackageTargetType(project.TargetType)
 		packageCode := buildPackageCode(project.ProjectCode)
 		packageName := fmt.Sprintf("%s-%s-%s", project.ProjectCode, versionCode, strings.ToLower(targetType))
-		previewURL := s.buildH5AccessURL(buildReleaseCode(project.ProjectCode + "-preview"))
+		publishTarget := "cloud"
+		environment := normalizeReleaseEnvironment(input.Environment, publishTarget)
+		releaseCode := buildReleaseCode(project.ProjectCode)
+		domain, accessURL, shareURL := s.buildReleaseURLs(project, releaseCode, publishTarget, environment)
 
 		createdPackage = model.AppPackage{
+			TenantCode:    tenantCode,
 			ProjectID:     project.ID,
 			VersionID:     &createdVersion.ID,
 			PackageCode:   packageCode,
@@ -358,8 +461,8 @@ func (s *AppReleaseService) QuickPublish(
 			Status:        "success",
 			ArtifactName:  packageName + ".zip",
 			ArtifactURL:   fmt.Sprintf("/api/v1/packages/%s/download", packageCode),
-			PreviewURL:    previewURL,
-			QRContent:     previewURL,
+			PreviewURL:    accessURL,
+			QRContent:     accessURL,
 			TriggerType:   "manual",
 			CreatedBy:     createdBy,
 			Summary:       buildPackageSummary(project.Name, targetType, versionCode, input.Summary, &createdVersion.VersionName),
@@ -368,12 +471,8 @@ func (s *AppReleaseService) QuickPublish(
 			return fmt.Errorf("创建打包记录失败: %w", err)
 		}
 
-		publishTarget := "cloud"
-		environment := normalizeReleaseEnvironment(input.Environment, publishTarget)
-		releaseCode := buildReleaseCode(project.ProjectCode)
-		domain, accessURL, shareURL := s.buildReleaseURLs(project, releaseCode, publishTarget, environment)
-
 		createdRelease = model.AppRelease{
+			TenantCode:    tenantCode,
 			ProjectID:     project.ID,
 			PackageID:     &createdPackage.ID,
 			ReleaseCode:   releaseCode,
@@ -409,21 +508,21 @@ func (s *AppReleaseService) QuickPublish(
 
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
-		Where("id = ?", createdVersion.ID).
+		Where("id = ? AND tenant_code = ?", createdVersion.ID, tenantCode).
 		First(&createdVersion).Error; err != nil {
 		return nil, fmt.Errorf("查询最新版本记录失败: %w", err)
 	}
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
 		Preload("Version").
-		Where("id = ?", createdPackage.ID).
+		Where("id = ? AND tenant_code = ?", createdPackage.ID, tenantCode).
 		First(&createdPackage).Error; err != nil {
 		return nil, fmt.Errorf("查询最新打包记录失败: %w", err)
 	}
 	if err := s.db.WithContext(ctx).
 		Preload("Project").
 		Preload("Package").
-		Where("id = ?", createdRelease.ID).
+		Where("id = ? AND tenant_code = ?", createdRelease.ID, tenantCode).
 		First(&createdRelease).Error; err != nil {
 		return nil, fmt.Errorf("查询最新发布记录失败: %w", err)
 	}
@@ -467,30 +566,18 @@ func (s *AppReleaseService) GetPublishedH5Page(ctx context.Context, releaseCode 
 		return nil, fmt.Errorf("查询发布页面失败: %w", err)
 	}
 
-	schemaJSON := ""
-	if release.Package != nil && release.Package.Version != nil {
-		snapshot, err := parseProjectVersionSnapshot(release.Package.Version.Snapshot)
-		if err != nil {
-			return nil, err
-		}
-		if snapshot.LowCodePage != nil {
-			schemaJSON = strings.TrimSpace(snapshot.LowCodePage.SchemaJSON)
-		}
+	if release.Package == nil || release.Package.Version == nil {
+		return nil, fmt.Errorf("发布记录缺少版本快照，无法渲染公开 H5")
 	}
 
-	if schemaJSON == "" {
-		var page model.AppProjectLowcodePage
-		if err := s.db.WithContext(ctx).
-			Where("project_id = ?", release.ProjectID).
-			First(&page).Error; err != nil {
-			if err == gorm.ErrRecordNotFound {
-				return nil, fmt.Errorf("发布页面未找到低代码 Schema")
-			}
-
-			return nil, fmt.Errorf("查询发布页面 Schema 失败: %w", err)
-		}
-		schemaJSON = page.SchemaJSON
+	snapshot, err := parseProjectVersionSnapshot(release.Package.Version.Snapshot)
+	if err != nil {
+		return nil, err
 	}
+	if snapshot.LowCodePage == nil || strings.TrimSpace(snapshot.LowCodePage.SchemaJSON) == "" {
+		return nil, fmt.Errorf("发布快照未包含低代码 Schema，无法渲染公开 H5")
+	}
+	schemaJSON := snapshot.LowCodePage.SchemaJSON
 
 	publicSchemaJSON, err := transformPublicH5Schema(schemaJSON)
 	if err != nil {
@@ -516,6 +603,7 @@ func toAppReleaseItem(release model.AppRelease) AppReleaseItem {
 
 	return AppReleaseItem{
 		ID:            release.ID,
+		TenantCode:    release.TenantCode,
 		ProjectID:     release.ProjectID,
 		ProjectName:   release.Project.Name,
 		ReleaseCode:   release.ReleaseCode,
@@ -548,6 +636,14 @@ func normalizePublishTarget(value string) string {
 	default:
 		return "cloud"
 	}
+}
+
+// normalizePublishTargetFilter 负责整理发布列表筛选值，空值表示同时查询云端与本地发布。
+func normalizePublishTargetFilter(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return normalizePublishTarget(value)
 }
 
 // normalizeReleaseEnvironment 负责统一发布环境字段。
@@ -594,6 +690,7 @@ func (s *AppReleaseService) buildReleaseURLs(
 ) (string, string, string) {
 	domain := s.publicBaseURL
 	accessURL := s.buildH5AccessURL(releaseCode)
+	domain = accessURL
 	shareURL := fmt.Sprintf("%s?from=share&env=%s", accessURL, url.QueryEscape(environment))
 	return domain, accessURL, shareURL
 }
@@ -683,7 +780,7 @@ func buildQuickPublishVersionCode(
 func normalizePublicBaseURL(value string) string {
 	trimmed := strings.TrimRight(strings.TrimSpace(value), "/")
 	if trimmed == "" {
-		return "http://localhost:8080"
+		return "http://localhost:8081"
 	}
 
 	return trimmed
@@ -703,6 +800,221 @@ func transformPublicH5Schema(schemaJSON string) (string, error) {
 	}
 
 	return string(content), nil
+}
+
+// freezeAmisRuntimeSchema 负责将编辑态运行变量固化为真实值，并移除仅供编辑器轮询的服务配置。
+func freezeAmisRuntimeSchema(
+	schemaJSON string,
+	runtime *AmisDashboardRuntimeResult,
+) (string, error) {
+	var schema any
+	if err := json.Unmarshal([]byte(schemaJSON), &schema); err != nil {
+		return "", fmt.Errorf("解析待发布 Amis Schema 失败: %w", err)
+	}
+	if runtime == nil {
+		return "", fmt.Errorf("生成发布快照失败: 真实运行态不能为空")
+	}
+
+	runtimeContent, err := json.Marshal(runtime)
+	if err != nil {
+		return "", fmt.Errorf("序列化低代码运行态失败: %w", err)
+	}
+	var runtimeValues map[string]any
+	if err := json.Unmarshal(runtimeContent, &runtimeValues); err != nil {
+		return "", fmt.Errorf("解析低代码运行态失败: %w", err)
+	}
+
+	resolved, err := freezeAmisRuntimeNode(schema, runtimeValues)
+	if err != nil {
+		return "", err
+	}
+	content, err := json.Marshal(resolved)
+	if err != nil {
+		return "", fmt.Errorf("序列化已固化 Amis Schema 失败: %w", err)
+	}
+
+	return string(content), nil
+}
+
+// freezeAmisRuntimeNode 负责递归解析运行态表达式，并把运行态 Service 降级为普通容器。
+func freezeAmisRuntimeNode(value any, runtimeValues map[string]any) (any, error) {
+	switch node := value.(type) {
+	case []any:
+		result := make([]any, len(node))
+		for index, item := range node {
+			resolved, err := freezeAmisRuntimeNode(item, runtimeValues)
+			if err != nil {
+				return nil, err
+			}
+			result[index] = resolved
+		}
+		return result, nil
+	case map[string]any:
+		node = applyBoundAmisRuntime(node, runtimeValues)
+		isRuntimeService := isAmisRuntimeServiceNode(node)
+		result := make(map[string]any, len(node))
+		for key, item := range node {
+			if isRuntimeService && isAmisRuntimeServiceField(key) {
+				continue
+			}
+			if key == "apiBinding" && containsAmisRuntimeEndpoint(item) {
+				continue
+			}
+
+			resolved, err := freezeAmisRuntimeNode(item, runtimeValues)
+			if err != nil {
+				return nil, err
+			}
+			result[key] = resolved
+		}
+		if isRuntimeService {
+			result["type"] = "container"
+		}
+		return result, nil
+	case string:
+		return resolveAmisRuntimeString(node, runtimeValues)
+	default:
+		return value, nil
+	}
+}
+
+// applyBoundAmisRuntime 负责把独立拖入画布的智能家居物料绑定为本次发布的真实运行值。
+func applyBoundAmisRuntime(node map[string]any, runtimeValues map[string]any) map[string]any {
+	componentType, _ := node["type"].(string)
+	if !strings.HasPrefix(componentType, "smart-") || !containsAmisRuntimeEndpoint(node["apiBinding"]) {
+		return node
+	}
+
+	result := make(map[string]any, len(node)+4)
+	for key, value := range node {
+		result[key] = value
+	}
+	assign := func(target string, source string) {
+		if value, ok := runtimeValues[source]; ok {
+			result[target] = value
+		}
+	}
+
+	switch componentType {
+	case "smart-device-stat", "smart-dashboard-metric-card":
+		assign("value", "online_controllable_count")
+		result["unit"] = "台"
+		assign("trend", "real_entity_trend")
+		assign("status", "status")
+	case "smart-environment-chart", "smart-dashboard-trend-panel":
+		assign("values", "trend_values")
+		assign("items", "trend_items")
+	case "smart-alert-list", "smart-dashboard-alert-panel":
+		assign("items", "alert_items")
+	case "smart-scene-action", "smart-dashboard-scene-panel":
+		assign("actions", "scene_actions")
+	case "smart-device-grid", "smart-dashboard-room-panel":
+		assign("items", "room_items")
+	case "smart-energy-gauge":
+		assign("value", "real_power_value")
+		assign("unit", "real_power_unit")
+		assign("trend", "real_power_trend")
+	case "smart-dashboard-hero":
+		assign("status", "status")
+		assign("syncText", "sync_text")
+	default:
+		assign("status", "status")
+		assign("trend", "real_entity_trend")
+		result["roomName"] = "Home Assistant"
+	}
+
+	return result
+}
+
+// resolveAmisRuntimeString 负责保留纯表达式原始类型，并在混合文本中替换为可读值。
+func resolveAmisRuntimeString(value string, runtimeValues map[string]any) (any, error) {
+	matches := amisRuntimeExpressionPattern.FindAllStringSubmatchIndex(value, -1)
+	if len(matches) == 0 {
+		return value, nil
+	}
+	if len(matches) == 1 && matches[0][0] == 0 && matches[0][1] == len(value) {
+		fieldName := value[matches[0][2]:matches[0][3]]
+		resolved, ok := runtimeValues[fieldName]
+		if !ok {
+			return nil, fmt.Errorf("发布快照包含未知运行态字段: runtime.%s", fieldName)
+		}
+		return resolved, nil
+	}
+
+	var builder strings.Builder
+	lastIndex := 0
+	for _, match := range matches {
+		fieldName := value[match[2]:match[3]]
+		resolved, ok := runtimeValues[fieldName]
+		if !ok {
+			return nil, fmt.Errorf("发布快照包含未知运行态字段: runtime.%s", fieldName)
+		}
+		builder.WriteString(value[lastIndex:match[0]])
+		builder.WriteString(stringifyAmisRuntimeValue(resolved))
+		lastIndex = match[1]
+	}
+	builder.WriteString(value[lastIndex:])
+	return builder.String(), nil
+}
+
+// stringifyAmisRuntimeValue 负责把嵌入文本中的运行态值稳定转换为字符串。
+func stringifyAmisRuntimeValue(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return typed
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(typed)
+	default:
+		content, err := json.Marshal(typed)
+		if err != nil {
+			return fmt.Sprint(typed)
+		}
+		return string(content)
+	}
+}
+
+// isAmisRuntimeServiceNode 负责识别默认看板真实运行态 Service 节点。
+func isAmisRuntimeServiceNode(node map[string]any) bool {
+	nodeType, _ := node["type"].(string)
+	if nodeType != "service" {
+		return false
+	}
+	return containsAmisRuntimeEndpoint(node["api"])
+}
+
+// containsAmisRuntimeEndpoint 负责检查字段中是否引用低代码真实运行态接口。
+func containsAmisRuntimeEndpoint(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		return strings.Contains(typed, "/api/amis/runtime/dashboard")
+	case map[string]any:
+		for _, item := range typed {
+			if containsAmisRuntimeEndpoint(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range typed {
+			if containsAmisRuntimeEndpoint(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isAmisRuntimeServiceField 负责列出发布快照中不应保留的编辑态轮询字段。
+func isAmisRuntimeServiceField(field string) bool {
+	switch field {
+	case "api", "interval", "silentPolling", "showErrorMsg", "messages", "name":
+		return true
+	default:
+		return false
+	}
 }
 
 func transformPublicH5Node(value any) any {
@@ -728,14 +1040,13 @@ func transformPublicH5Node(value any) any {
 		title := stringifySchemaField(node["title"], "智能家居组件")
 		status := stringifySchemaField(node["status"], "待同步")
 		roomName := stringifySchemaField(node["roomName"], "全屋")
-		apiBinding := stringifySchemaField(node["apiBinding"], "")
 		return map[string]any{
 			"type":      "container",
 			"className": "smart-dashboard-card smart-dashboard-card--legacy",
 			"body": []any{
 				map[string]any{
 					"type": "tpl",
-					"tpl":  buildPublicH5SmartComponentText(rawType, title, status, roomName, node, apiBinding),
+					"tpl":  buildPublicH5SmartComponentText(rawType, title, status, roomName, node),
 				},
 			},
 		}
@@ -831,7 +1142,7 @@ func buildPublicH5DashboardComponentText(componentType string, node map[string]a
 	case "smart-dashboard-scene-panel":
 		return buildPublicH5DashboardScenes(node)
 	default:
-		return buildPublicH5SmartComponentText(componentType, "智能家居 Dashboard 组件", "待同步", "全屋", node, "")
+		return buildPublicH5SmartComponentText(componentType, "智能家居 Dashboard 组件", "待同步", "全屋", node)
 	}
 }
 
@@ -890,17 +1201,11 @@ func buildPublicH5DashboardMetric(node map[string]any) string {
 func buildPublicH5DashboardPanelHeader(node map[string]any, fallbackSubtitle string, fallbackTitle string) string {
 	subtitle := stringifySchemaField(node["subtitle"], fallbackSubtitle)
 	title := stringifySchemaField(node["title"], fallbackTitle)
-	apiBinding := stringifySchemaField(node["apiBinding"], "")
-	chip := ""
-	if apiBinding != "" {
-		chip = fmt.Sprintf(`<span class="smart-dashboard-chip">只读接口 %s</span>`, templateEscape(apiBinding))
-	}
 
 	return fmt.Sprintf(
-		`<div class="smart-dashboard-panel__header"><div><span class="smart-dashboard__eyebrow">%s</span><h2>%s</h2></div>%s</div>`,
+		`<div class="smart-dashboard-panel__header"><div><span class="smart-dashboard__eyebrow">%s</span><h2>%s</h2></div></div>`,
 		templateEscape(subtitle),
 		templateEscape(title),
-		chip,
 	)
 }
 
@@ -1013,29 +1318,109 @@ func buildPublicH5SmartComponentText(
 	status string,
 	roomName string,
 	node map[string]any,
-	apiBinding string,
 ) string {
+	meta := publicH5SmartComponentMeta(componentType)
 	parts := []string{
 		`<div class="smart-dashboard-card__top">`,
-		fmt.Sprintf(`<span class="smart-dashboard-chip">%s</span>`, templateEscape(roomName)),
+		fmt.Sprintf(`<span class="smart-dashboard-chip">%s</span>`, templateEscape(meta.Scene)),
 		fmt.Sprintf(`<span class="smart-dashboard-card__status">%s</span>`, templateEscape(status)),
 		`</div>`,
 		fmt.Sprintf(`<h3 class="smart-dashboard-card__title">%s</h3>`, templateEscape(title)),
-		fmt.Sprintf(`<p class="smart-dashboard-card__desc">组件类型：%s</p>`, templateEscape(componentType)),
+		fmt.Sprintf(`<p class="smart-dashboard-card__desc">%s</p>`, templateEscape(meta.Description)),
 	}
-	if value, ok := node["value"]; ok {
+
+	switch componentType {
+	case "smart-environment-chart":
+		parts = append(parts, buildPublicH5SmartTrend(node["values"]))
+	case "smart-alert-list", "smart-device-grid":
+		parts = append(parts, buildPublicH5SmartList(node["items"]))
+	case "smart-scene-action":
+		parts = append(parts, buildPublicH5SmartList(node["actions"]))
+	default:
+		value := status
+		if rawValue, ok := node["value"]; ok {
+			value = stringifySchemaField(rawValue, status)
+		}
 		unit := stringifySchemaField(node["unit"], "")
 		parts = append(parts, fmt.Sprintf(
 			`<div class="smart-dashboard-card__value">%s<span>%s</span></div>`,
-			templateEscape(fmt.Sprint(value)),
+			templateEscape(value),
 			templateEscape(unit),
 		))
-	}
-	if apiBinding != "" {
-		parts = append(parts, fmt.Sprintf(`<p class="smart-dashboard-card__binding">接口绑定：%s</p>`, templateEscape(apiBinding)))
+		if trend := stringifySchemaField(node["trend"], ""); trend != "" {
+			parts = append(parts, fmt.Sprintf(`<p class="smart-dashboard-card__binding">%s</p>`, templateEscape(trend)))
+		}
 	}
 
+	if strings.TrimSpace(roomName) != "" {
+		parts = append(parts, fmt.Sprintf(
+			`<div class="smart-dashboard-card__location"><span>部署空间</span><strong>%s</strong></div>`,
+			templateEscape(roomName),
+		))
+	}
 	return strings.Join(parts, "")
+}
+
+type publicH5SmartComponentMetadata struct {
+	Scene       string
+	Description string
+}
+
+// publicH5SmartComponentMeta 负责为公开 H5 提供业务化组件名称，避免展示内部渲染器类型。
+func publicH5SmartComponentMeta(componentType string) publicH5SmartComponentMetadata {
+	metadata := map[string]publicH5SmartComponentMetadata{
+		"smart-device-stat":       {Scene: "智能家居", Description: "展示设备在线、告警和总体运行状态。"},
+		"smart-environment-chart": {Scene: "环境监测", Description: "展示温湿度、空气质量等趋势数据。"},
+		"smart-light-control":     {Scene: "智能照明", Description: "展示房间灯光开关、亮度与色温状态。"},
+		"smart-curtain-control":   {Scene: "场景联动", Description: "展示窗帘开合度与预设位状态。"},
+		"smart-climate-control":   {Scene: "环境调节", Description: "展示空调模式、温度与风速状态。"},
+		"smart-sensor-status":     {Scene: "环境监测", Description: "展示温湿度、烟雾、人体感应等结果。"},
+		"smart-door-lock":         {Scene: "安防监控", Description: "展示门锁状态与剩余电量信息。"},
+		"smart-camera-feed":       {Scene: "安防监控", Description: "展示摄像头在线、回放与快照状态。"},
+		"smart-alert-list":        {Scene: "安防中心", Description: "展示异常事件和告警清单。"},
+		"smart-scene-action":      {Scene: "场景联动", Description: "展示场景与自动化执行状态。"},
+		"smart-device-grid":       {Scene: "全屋控制", Description: "展示房间内常用设备集合。"},
+		"smart-energy-gauge":      {Scene: "能源中心", Description: "展示当前能耗占比与峰值负载。"},
+	}
+	if item, ok := metadata[componentType]; ok {
+		return item
+	}
+	return publicH5SmartComponentMetadata{Scene: "智能家居", Description: "展示当前组件的只读运行状态。"}
+}
+
+// buildPublicH5SmartList 负责把专用组件的数组数据转换为紧凑只读标签列表。
+func buildPublicH5SmartList(value any) string {
+	items := schemaListItems(value)
+	if len(items) == 0 {
+		return `<div class="smart-dashboard-empty">暂无数据</div>`
+	}
+
+	rows := make([]string, 0, len(items))
+	for _, item := range items {
+		rows = append(rows, fmt.Sprintf(`<span>%s</span>`, templateEscape(item)))
+	}
+	return `<div class="smart-dashboard-smart-list">` + strings.Join(rows, "") + `</div>`
+}
+
+// buildPublicH5SmartTrend 负责把专用环境组件趋势转换为公开 H5 可渲染的只读行。
+func buildPublicH5SmartTrend(value any) string {
+	values, ok := value.([]any)
+	if !ok || len(values) == 0 {
+		return `<div class="smart-dashboard-empty">暂无数据</div>`
+	}
+
+	rows := make([]string, 0, len(values))
+	for _, rawValue := range values {
+		item, _ := rawValue.(map[string]any)
+		label := stringifySchemaField(item["label"], "指标")
+		metricValue := stringifySchemaField(item["value"], "--")
+		rows = append(rows, fmt.Sprintf(
+			`<div><span>%s</span><strong>%s</strong></div>`,
+			templateEscape(label),
+			templateEscape(metricValue),
+		))
+	}
+	return `<div class="smart-dashboard-smart-trend">` + strings.Join(rows, "") + `</div>`
 }
 
 func templateEscape(value string) string {
@@ -1066,5 +1451,5 @@ func buildReleaseSummary(
 		targetLabel = "本地"
 	}
 
-	return fmt.Sprintf("%s已发布到%s环境（%s），可直接用于验收演示。", projectName, targetLabel, environment)
+	return fmt.Sprintf("%s已发布到%s环境（%s），可用于验收访问。", projectName, targetLabel, environment)
 }

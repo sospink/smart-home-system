@@ -135,8 +135,8 @@ const showBg = ref(false)
 const t = window['$t']
 
 const formInline = reactive({
-  username: 'admin',
-  password: 'change_me',
+  username: '',
+  password: '',
 })
 
 const rules = {
@@ -190,19 +190,22 @@ const handleSubmit = async (e: Event) => {
     if (!errors) {
       const { username, password } = formInline
       loading.value = true
-      // 提交请求
-      const res = await loginApi({
-        username,
-        password
-      })
-      if(res && res.data) {
-        // 登录成功后同步本地状态，兼容原生 GoView 设计器的 token 读取逻辑。
-        applyGoviewLoginResult(res.data)
-        
-        window['$message'].success(t('login.login_success'))
-        routerTurnByName(PageEnum.BASE_HOME_NAME, true)
+      try {
+        // 提交请求
+        const res = await loginApi({
+          username,
+          password
+        })
+        if(res && res.data) {
+          // 登录成功后同步本地状态，兼容原生 GoView 设计器的 token 读取逻辑。
+          applyGoviewLoginResult(res.data)
+
+          window['$message'].success(t('login.login_success'))
+          routerTurnByName(PageEnum.BASE_HOME_NAME, true)
+        }
+      } finally {
+        loading.value = false
       }
-      loading.value = false
     } else {
       window['$message'].error(t('login.login_message'))
     }

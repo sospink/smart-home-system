@@ -11,19 +11,26 @@ import {
   ProFormText,
   ProFormTextArea,
   ProTable,
-  StatisticCard,
   type ProColumns,
 } from '@ant-design/pro-components'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Empty, QRCode, Skeleton, Space, Tag, Typography } from 'antd'
-import { useEffect, useMemo } from 'react'
+import { Alert, App, Button, Empty, QRCode, Skeleton, Space, Tag, Typography } from 'antd'
+import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
+import { LowCodeWorkflowStatus } from '../../components/common/low-code-workflow-status'
+import { copyTextToClipboard } from '../../lib/clipboard'
+import { chooseExternalNavigation } from '../../lib/external-navigation'
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from '../../lib/platform-connectivity'
 import { getRequestErrorDescription } from '../../lib/request'
 import { getAmisProjectPage } from '../../services/amis'
-import { listProjects } from '../../services/projects'
+import { getProjectOptionsQueryKey, listProjects, projectOptionsStaleTime } from '../../services/projects'
 import { listReleases, quickPublishProject } from '../../services/releases'
 import { useActiveProjectStore } from '../../stores/active-project-store'
+import { useAuthStore } from '../../stores/auth-store'
 import type { AppReleaseItem, QuickPublishPayload, QuickPublishResult } from '../../types/api'
 
 interface PublishFormValues {
@@ -51,58 +58,66 @@ function formatDateTime(value?: string) {
 
 // 合同第29、30、31、32、33、34条：发布与分享页负责把低代码项目一键发布为可访问 H5，并展示访问地址与二维码。
 export function PublishPage() {
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const navigate = useNavigate()
   const params = useParams()
   const queryClient = useQueryClient()
   const [searchParams, setSearchParams] = useSearchParams()
   const requestedProjectId = Number(searchParams.get('projectId') ?? params.projectId ?? '0')
+  const tenantCode = useAuthStore((state) => state.user?.tenant_code)
   const activeProjectId = useActiveProjectStore((state) => state.activeProjectId)
   const setActiveProjectId = useActiveProjectStore((state) => state.setActiveProjectId)
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  )
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable
 
-  const latestProjectQuery = useQuery({
-    queryKey: ['publish-latest-project'],
-    queryFn: () => listProjects({ page: 1, pageSize: 1 }),
-    enabled: requestedProjectId <= 0 && !activeProjectId,
+  const projectsQuery = useQuery({
+    queryKey: getProjectOptionsQueryKey(tenantCode),
+    queryFn: () => listProjects({ page: 1, pageSize: 100 }),
+    enabled: platformReachable,
+    staleTime: projectOptionsStaleTime,
   })
 
   const effectiveProjectId = useMemo(() => {
-    if (requestedProjectId > 0) {
+    const projects = platformReachable && !projectsQuery.isError ? projectsQuery.data?.items ?? [] : []
+    if (requestedProjectId > 0 && projects.some((project) => project.id === requestedProjectId)) {
       return requestedProjectId
     }
-    if (activeProjectId && activeProjectId > 0) {
+    if (activeProjectId && projects.some((project) => project.id === activeProjectId)) {
       return activeProjectId
     }
-    return latestProjectQuery.data?.items?.[0]?.id ?? 0
-  }, [activeProjectId, latestProjectQuery.data?.items, requestedProjectId])
+    return projects[0]?.id ?? 0
+  }, [activeProjectId, platformReachable, projectsQuery.data?.items, projectsQuery.isError, requestedProjectId])
 
   const projectPageQuery = useQuery({
     queryKey: ['publish-amis-project-page', effectiveProjectId],
     queryFn: () => getAmisProjectPage(effectiveProjectId),
-    enabled: effectiveProjectId > 0,
+    enabled: platformReachable && effectiveProjectId > 0,
   })
 
   const releasesQuery = useQuery({
     queryKey: ['publish-releases', effectiveProjectId],
     queryFn: () => listReleases({ page: 1, pageSize: 20, projectId: effectiveProjectId }),
-    enabled: effectiveProjectId > 0,
+    enabled: platformReachable && effectiveProjectId > 0 && projectPageQuery.isSuccess && Boolean(projectPageQuery.data),
   })
 
   const latestRelease = releasesQuery.data?.items?.[0] ?? null
 
   const publishMutation = useMutation({
-    mutationFn: (payload: QuickPublishPayload) => quickPublishProject(effectiveProjectId, payload),
-    onSuccess: (result) => {
+    mutationFn: (payload: QuickPublishPayload) => {
+      if (!platformReachable) {
+        throw new Error('平台服务暂不可达，当前无法发布应用')
+      }
+      return quickPublishProject(effectiveProjectId, payload)
+    },
+    onSuccess: () => {
       message.success('发布成功，H5 访问地址已生成')
       void queryClient.invalidateQueries({ queryKey: ['publish-releases', effectiveProjectId] })
       void queryClient.invalidateQueries({ queryKey: ['publish-amis-project-page', effectiveProjectId] })
       setActiveProjectId(effectiveProjectId)
-      window.setTimeout(() => {
-        const url = result.access_url || result.release.access_url
-        if (url) {
-          window.open(url, '_blank', 'noopener,noreferrer')
-        }
-      }, 300)
     },
     onError: (error) => {
       message.error(getRequestErrorDescription(error, '一键发布失败'))
@@ -110,10 +125,10 @@ export function PublishPage() {
   })
 
   useEffect(() => {
-    if (requestedProjectId <= 0 && effectiveProjectId > 0) {
+    if (!projectsQuery.isLoading && effectiveProjectId > 0 && requestedProjectId !== effectiveProjectId) {
       setSearchParams({ projectId: String(effectiveProjectId) }, { replace: true })
     }
-  }, [effectiveProjectId, requestedProjectId, setSearchParams])
+  }, [effectiveProjectId, projectsQuery.isLoading, requestedProjectId, setSearchParams])
 
   useEffect(() => {
     if (effectiveProjectId > 0) {
@@ -122,8 +137,17 @@ export function PublishPage() {
   }, [effectiveProjectId, setActiveProjectId])
 
   const handleCopy = async (value: string, label: string) => {
-    await navigator.clipboard.writeText(value)
-    message.success(label)
+    const copied = await copyTextToClipboard(value)
+    if (copied) {
+      message.success(label)
+      return
+    }
+
+    message.error('复制失败，请手动选择链接')
+  }
+
+  const handleOpenURL = (url: string) => {
+    chooseExternalNavigation(modal, url, '已发布 H5')
   }
 
   const columns: ProColumns<AppReleaseItem>[] = [
@@ -163,7 +187,7 @@ export function PublishPage() {
       width: 190,
       fixed: 'right',
       render: (_, record) => [
-        <a key="open" onClick={() => window.open(record.access_url, '_blank', 'noopener,noreferrer')}>
+        <a key="open" onClick={() => handleOpenURL(record.access_url)}>
           打开 H5
         </a>,
         <a key="copy" onClick={() => void handleCopy(record.access_url, '访问地址已复制')}>
@@ -173,8 +197,31 @@ export function PublishPage() {
     },
   ]
 
-  if (latestProjectQuery.isLoading && requestedProjectId <= 0 && !activeProjectId) {
+  if (!platformReachable) {
+    return (
+      <Alert
+        showIcon
+        type="warning"
+        message="平台服务暂不可达"
+        description="发布配置、历史记录和访问地址已暂停展示，服务恢复后会自动重新加载。"
+      />
+    )
+  }
+
+  if (projectsQuery.isLoading) {
     return <Skeleton active />
+  }
+
+  if (projectsQuery.isError) {
+    return (
+      <Alert
+        showIcon
+        type="error"
+        message="应用项目加载失败"
+        description={getRequestErrorDescription(projectsQuery.error, '当前无法读取可发布的应用项目')}
+        action={<Button onClick={() => void projectsQuery.refetch()}>重新加载</Button>}
+      />
+    )
   }
 
   if (!effectiveProjectId) {
@@ -187,6 +234,22 @@ export function PublishPage() {
     )
   }
 
+  if (projectPageQuery.isError || (projectPageQuery.isSuccess && !projectPageQuery.data)) {
+    return (
+      <Empty
+        description={getRequestErrorDescription(projectPageQuery.error, '当前项目读取失败，请重新加载')}
+        image={Empty.PRESENTED_IMAGE_SIMPLE}
+      >
+        <Space>
+          <Button type="primary" onClick={() => void projectPageQuery.refetch()}>
+            重新加载
+          </Button>
+          <Button onClick={() => navigate('/admin/apps/projects')}>打开应用项目管理</Button>
+        </Space>
+      </Empty>
+    )
+  }
+
   const projectPage = projectPageQuery.data
   const publishResult = publishMutation.data as QuickPublishResult | undefined
   const displayRelease = publishResult?.release ?? latestRelease
@@ -195,12 +258,12 @@ export function PublishPage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div className="table-summary">
-        <StatisticCard statistic={{ title: '当前项目', value: projectPage?.project.name ?? '加载中' }} />
-        <StatisticCard statistic={{ title: '目标类型', value: projectPage?.project.target_type ?? '--' }} />
-        <StatisticCard statistic={{ title: '低代码组件', value: projectPage?.component_count ?? 0, suffix: '个' }} />
-        <StatisticCard statistic={{ title: '最近保存', value: formatDateTime(projectPage?.last_saved_at) }} />
-      </div>
+      <LowCodeWorkflowStatus
+        current="publish"
+        projectPage={projectPage}
+        projectId={effectiveProjectId}
+        loading={projectPageQuery.isLoading}
+      />
 
       <ProCard
         title="一键发布"
@@ -236,6 +299,10 @@ export function PublishPage() {
             summary: '低代码编辑器一键发布',
           }}
           onFinish={async (values) => {
+            if (!platformReachable) {
+              message.warning('平台服务暂不可达，当前无法发布应用')
+              return false
+            }
             await publishMutation.mutateAsync({
               version: values.version,
               environment: values.environment,
@@ -283,7 +350,7 @@ export function PublishPage() {
                 <Button icon={<CopyOutlined />} onClick={() => void handleCopy(displayShareURL, '分享链接已复制')}>
                   复制分享链接
                 </Button>
-                <Button type="primary" icon={<RocketOutlined />} onClick={() => window.open(displayAccessURL, '_blank', 'noopener,noreferrer')}>
+                <Button type="primary" icon={<RocketOutlined />} onClick={() => handleOpenURL(displayAccessURL)}>
                   打开 H5
                 </Button>
               </Space>

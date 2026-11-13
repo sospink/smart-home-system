@@ -1,6 +1,6 @@
 import { onUnmounted } from 'vue';
 import html2canvas from 'html2canvas'
-import { getUUID, httpErrorHandle, fetchRouteParamsLocation, base64toFile, JSONStringify, JSONParse } from '@/utils'
+import { getUUID, fetchRouteParamsLocation, base64toFile, JSONStringify, JSONParse } from '@/utils'
 import { useChartEditStore } from '@/store/modules/chartEditStore/chartEditStore'
 import { EditCanvasTypeEnum, ChartEditStoreEnum, ProjectInfoEnum, ChartEditStorage } from '@/store/modules/chartEditStore/chartEditStore.d'
 import { useChartHistoryStore } from '@/store/modules/chartHistoryStore/chartHistoryStore'
@@ -243,6 +243,13 @@ export const useSync = () => {
     chartEditStore.setProjectInfo(ProjectInfoEnum.RELEASE, state === 1)
   }
 
+  const resolveProjectLoadError = (error: unknown) => {
+    const responseMessage = (error as any)?.response?.data?.message
+    if (typeof responseMessage === 'string' && responseMessage.trim()) return responseMessage
+    if (error instanceof SyntaxError) return '大屏画布数据格式无效，请返回项目列表后重新配置'
+    return '无法连接大屏服务，请检查平台后端和网络连接后重试'
+  }
+
   // * 数据获取
   const dataSyncFetch = async () => {
     // 重新拉取项目数据前，先回退到默认画布状态，避免空项目继承上一个项目的配置和筛选状态。
@@ -264,19 +271,26 @@ export const useSync = () => {
           setTimeout(() => {
             chartEditStore.setEditCanvas(EditCanvasTypeEnum.SAVE_STATUS, SyncEnum.SUCCESS)
           }, 1000)
-          return
+          return { success: true, message: '' }
         }else {
           chartEditStore.setProjectInfo(ProjectInfoEnum.PROJECT_ID, fetchRouteParamsLocation())
         }
         setTimeout(() => {
           chartEditStore.setEditCanvas(EditCanvasTypeEnum.SAVE_STATUS, SyncEnum.SUCCESS)
         }, 1000)
-        return
+        return { success: true, message: '' }
       }
       chartEditStore.setEditCanvas(EditCanvasTypeEnum.SAVE_STATUS, SyncEnum.FAILURE)
+      return {
+        success: false,
+        message: res?.message || '大屏项目不存在或已被删除'
+      }
     } catch (error) {
       chartEditStore.setEditCanvas(EditCanvasTypeEnum.SAVE_STATUS, SyncEnum.FAILURE)
-      httpErrorHandle()
+      return {
+        success: false,
+        message: resolveProjectLoadError(error)
+      }
     }
   }
 

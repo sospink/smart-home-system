@@ -6,6 +6,9 @@
           <n-tag :bordered="false" type="primary" style="border-radius: 5px">
             {{ targetData.request.requestContentType === RequestContentTypeEnum.DEFAULT ? '普通请求' : 'SQL请求' }}
           </n-tag>
+          <n-tag v-if="targetData.request.platformDataSource?.enabled" :bordered="false" type="success" style="border-radius: 5px">
+            平台数据源
+          </n-tag>
         </setting-item>
 
         <setting-item name="方式">
@@ -26,7 +29,7 @@
       </setting-item-box>
 
       <setting-item-box name="源地址" :alone="true">
-        <n-input size="small" :placeholder="requestOriginUrl || '暂无'" :disabled="true">
+        <n-input size="small" :placeholder="targetData.request.platformDataSource?.enabled ? '主平台托管数据源' : requestOriginUrl || '暂无'" :disabled="true">
           <template #prefix>
             <n-icon :component="PulseIcon" />
           </template>
@@ -34,7 +37,7 @@
       </setting-item-box>
 
       <setting-item-box name="组件地址" :alone="true">
-        <n-input size="small" :placeholder="targetData.request.requestUrl || '暂无'" :disabled="true">
+        <n-input size="small" :placeholder="targetData.request.platformDataSource?.sourceCode || targetData.request.requestUrl || '暂无'" :disabled="true">
           <template #prefix>
             <n-icon :component="FlashIcon" />
           </template>
@@ -91,10 +94,8 @@ import { icon } from '@/plugins'
 import { useDesignStore } from '@/store/modules/designStore/designStore'
 import { SettingItemBox, SettingItem } from '@/components/Pages/ChartItemSetting'
 import { ChartDataRequest } from '../ChartDataRequest/index'
-import { RequestHttpEnum, ResultEnum, SelectHttpTimeNameObj, RequestContentTypeEnum } from '@/enums/httpEnum'
-import { chartDataUrl, rankListUrl, scrollBoardUrl, numberFloatUrl, numberIntUrl, textUrl, imageUrl } from '@/api/mock'
-import { http, customizeHttp } from '@/api/http'
-import { SelectHttpType } from '../../index.d'
+import { SelectHttpTimeNameObj, RequestContentTypeEnum } from '@/enums/httpEnum'
+import { customizeHttp } from '@/api/http'
 import { ChartDataMatchingAndShow } from '../ChartDataMatchingAndShow'
 import { useTargetData } from '../../../hooks/useTargetData.hook'
 import { newFunctionHandle } from '@/utils'
@@ -127,7 +128,10 @@ const sendHandle = async () => {
   if (!targetData.value?.request) return
   loading.value = true
   try {
-    const res = await customizeHttp(toRaw(targetData.value.request), toRaw(chartEditStore.getRequestGlobalConfig))
+    const res = await customizeHttp(toRaw(targetData.value.request), toRaw(chartEditStore.getRequestGlobalConfig), {
+      projectId: chartEditStore.getProjectInfo.projectId,
+      componentId: targetData.value.id
+    })
     loading.value = false
     if (res) {
       const { data } = res

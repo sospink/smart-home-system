@@ -3,6 +3,7 @@ import { NIcon } from 'naive-ui'
 import screenfull from 'screenfull'
 import throttle from 'lodash/throttle'
 import Image_404 from '../assets/images/exception/image-404.png'
+import No_Image from '../assets/images/canvas/noImage.png'
 import html2canvas from 'html2canvas'
 import { downloadByA } from './file'
 import { toString } from './type'
@@ -52,6 +53,14 @@ export const renderLang = (lang: string, set = {}, tag = 'span') => {
  */
 export const requireErrorImg = () => {
   return Image_404
+}
+
+/**
+ * * 获取尚未生成缩略图时的本地占位图
+ * @returns url
+ */
+export const requireNoImage = () => {
+  return No_Image
 }
 
 /**

@@ -5,10 +5,13 @@ import {RouteComponentProps} from 'react-router-dom';
 import {
   AmisProjectPageResult,
   AmisSessionResult,
+  amisSessionExpiredEvent,
   getProjectPage,
-  getSession
+  getSession,
+  restoreAmisTokenFromSearch
 } from '../api';
 import '../custom/smart-home';
+import {usePlatformConnectivity} from '../use-platform-connectivity';
 
 interface PreviewProps extends RouteComponentProps {
   amisEnv: any;
@@ -16,6 +19,7 @@ interface PreviewProps extends RouteComponentProps {
 
 export default function PreviewPage({history, location, amisEnv}: PreviewProps) {
   const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
+  const amisToken = useMemo(() => restoreAmisTokenFromSearch(searchParams), [searchParams]);
   const projectId = Number(searchParams.get('projectId') || '0');
   const embed = searchParams.get('embed') === '1';
   const [session, setSession] = useState<AmisSessionResult | null>(null);
@@ -23,6 +27,16 @@ export default function PreviewPage({history, location, amisEnv}: PreviewProps) 
   const [schema, setSchema] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const connectivity = usePlatformConnectivity(Boolean(session && page && schema));
+
+  useEffect(() => {
+    const handleSessionExpired = () => {
+      setError('当前会话已过期，请从主平台重新打开低代码工作台');
+    };
+
+    window.addEventListener(amisSessionExpiredEvent, handleSessionExpired);
+    return () => window.removeEventListener(amisSessionExpiredEvent, handleSessionExpired);
+  }, []);
 
   useEffect(() => {
     async function bootstrap() {
@@ -51,7 +65,17 @@ export default function PreviewPage({history, location, amisEnv}: PreviewProps) 
     }
 
     bootstrap();
-  }, [projectId]);
+  }, [amisToken, projectId]);
+
+  useEffect(() => {
+    if (!amisToken) {
+      return;
+    }
+
+    const sanitizedSearchParams = new URLSearchParams(location.search);
+    sanitizedSearchParams.delete('amisToken');
+    history.replace(`${location.pathname}?${sanitizedSearchParams.toString()}`);
+  }, [amisToken, history, location.pathname, location.search]);
 
   if (loading) {
     return (
@@ -65,6 +89,24 @@ export default function PreviewPage({history, location, amisEnv}: PreviewProps) 
     return (
       <div className="smart-home-shell smart-home-shell--center">
         <div className="smart-home-empty-card">{error || '当前页面不可用'}</div>
+      </div>
+    );
+  }
+
+  if (!connectivity.reachable) {
+    return (
+      <div className="smart-home-shell smart-home-shell--center">
+        <div className="smart-home-empty-card smart-home-empty-card--status">
+          <strong>平台服务暂不可达</strong>
+          <span>实时预览数据已隐藏，服务恢复后会重新显示。</span>
+          <button
+            type="button"
+            disabled={connectivity.checking}
+            onClick={() => void connectivity.probe()}
+          >
+            {connectivity.checking ? '正在重试...' : '重新连接'}
+          </button>
+        </div>
       </div>
     );
   }

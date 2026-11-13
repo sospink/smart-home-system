@@ -9,19 +9,22 @@ import (
 
 	"smart-home-system/se-system-backend/internal/model"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 // BaaSDatabaseService 负责云端数据库管理页相关业务逻辑。
 type BaaSDatabaseService struct {
 	db                 *gorm.DB
+	redis              *redis.Client
 	databaseCapacityGB int
 }
 
 // NewBaaSDatabaseService 负责创建云端数据库服务。
-func NewBaaSDatabaseService(db *gorm.DB, databaseCapacityGB int) *BaaSDatabaseService {
+func NewBaaSDatabaseService(db *gorm.DB, redisClient *redis.Client, databaseCapacityGB int) *BaaSDatabaseService {
 	return &BaaSDatabaseService{
 		db:                 db,
+		redis:              redisClient,
 		databaseCapacityGB: databaseCapacityGB,
 	}
 }
@@ -36,6 +39,7 @@ type BaaSCollectionListQuery struct {
 // BaaSCollectionItem 描述云端数据库集合列表项。
 type BaaSCollectionItem struct {
 	ID               uint   `json:"id"`
+	TenantCode       string `json:"tenant_code"`
 	Name             string `json:"name"`
 	CollectionCode   string `json:"collection_code"`
 	Description      string `json:"description"`
@@ -76,6 +80,7 @@ type BaaSRecordListQuery struct {
 // BaaSRecordItem 描述集合记录列表项。
 type BaaSRecordItem struct {
 	ID           uint   `json:"id"`
+	TenantCode   string `json:"tenant_code"`
 	CollectionID uint   `json:"collection_id"`
 	RecordKey    string `json:"record_key"`
 	Title        string `json:"title"`
@@ -116,8 +121,12 @@ func (s *BaaSDatabaseService) ListCollections(
 ) (*BaaSCollectionListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
-	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSCollection{})
+	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSCollection{}).Where("tenant_code = ?", tenantCode)
 	keyword := strings.TrimSpace(query.Keyword)
 	if keyword != "" {
 		likeKeyword := "%" + keyword + "%"
@@ -171,7 +180,12 @@ func (s *BaaSDatabaseService) CreateCollection(
 	ctx context.Context,
 	input BaaSCollectionInput,
 ) (*BaaSCollectionItem, error) {
-	collection, err := buildBaaSCollectionModel(input, s.databaseCapacityGB)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
+	collection, err := s.buildBaaSCollectionModel(ctx, tenantCode, input, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -190,19 +204,28 @@ func (s *BaaSDatabaseService) UpdateCollection(
 	collectionID uint,
 	input BaaSCollectionInput,
 ) (*BaaSCollectionItem, error) {
-	var collection model.BaaSCollection
-	if err := s.db.WithContext(ctx).First(&collection, collectionID).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("云端数据库集合不存在")
-		}
-		return nil, fmt.Errorf("查询云端数据库集合失败: %w", err)
-	}
-
-	nextCollection, err := buildBaaSCollectionModel(input, s.databaseCapacityGB)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
 	if err != nil {
 		return nil, err
 	}
 
+	var collection model.BaaSCollection
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", collectionID).
+		First(&collection).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前工作空间下未找到目标云端数据库集合")
+		}
+		return nil, fmt.Errorf("查询云端数据库集合失败: %w", err)
+	}
+
+	nextCollection, err := s.buildBaaSCollectionModel(ctx, tenantCode, input, collectionID)
+	if err != nil {
+		return nil, err
+	}
+
+	collection.TenantCode = tenantCode
 	collection.Name = nextCollection.Name
 	collection.CollectionCode = nextCollection.CollectionCode
 	collection.Description = nextCollection.Description
@@ -224,12 +247,26 @@ func (s *BaaSDatabaseService) UpdateCollection(
 
 // DeleteCollection 负责删除集合及其下属记录。
 func (s *BaaSDatabaseService) DeleteCollection(ctx context.Context, collectionID uint) error {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return err
+	}
+
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("collection_id = ?", collectionID).Delete(&model.BaaSRecord{}).Error; err != nil {
+		if err := tx.
+			Where("tenant_code = ?", tenantCode).
+			Where("collection_id = ?", collectionID).
+			Delete(&model.BaaSRecord{}).Error; err != nil {
 			return fmt.Errorf("删除云端数据库记录失败: %w", err)
 		}
-		if err := tx.Delete(&model.BaaSCollection{}, collectionID).Error; err != nil {
+		result := tx.
+			Where("tenant_code = ?", tenantCode).
+			Delete(&model.BaaSCollection{}, collectionID)
+		if result.Error != nil {
 			return fmt.Errorf("删除云端数据库集合失败: %w", err)
+		}
+		if result.RowsAffected == 0 {
+			return newAccessError("当前工作空间下未找到目标云端数据库集合")
 		}
 		return nil
 	})
@@ -242,9 +279,17 @@ func (s *BaaSDatabaseService) ListRecords(
 ) (*BaaSRecordListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.getScopedCollection(ctx, tenantCode, query.CollectionID); err != nil {
+		return nil, err
+	}
 
 	dbQuery := s.db.WithContext(ctx).
 		Model(&model.BaaSRecord{}).
+		Where("tenant_code = ?", tenantCode).
 		Where("collection_id = ?", query.CollectionID)
 
 	keyword := strings.TrimSpace(query.Keyword)
@@ -290,7 +335,15 @@ func (s *BaaSDatabaseService) CreateRecord(
 	ctx context.Context,
 	input BaaSRecordInput,
 ) (*BaaSRecordItem, error) {
-	record, err := buildBaaSRecordModel(input)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.getScopedCollection(ctx, tenantCode, input.CollectionID); err != nil {
+		return nil, err
+	}
+
+	record, err := buildBaaSRecordModel(tenantCode, input)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +353,7 @@ func (s *BaaSDatabaseService) CreateRecord(
 			return fmt.Errorf("创建集合记录失败: %w", err)
 		}
 		if err := tx.Model(&model.BaaSCollection{}).
+			Where("tenant_code = ?", tenantCode).
 			Where("id = ?", input.CollectionID).
 			UpdateColumn("record_count", gorm.Expr("record_count + ?", 1)).Error; err != nil {
 			return fmt.Errorf("更新集合记录数量失败: %w", err)
@@ -319,19 +373,31 @@ func (s *BaaSDatabaseService) UpdateRecord(
 	recordID uint,
 	input BaaSRecordInput,
 ) (*BaaSRecordItem, error) {
-	var record model.BaaSRecord
-	if err := s.db.WithContext(ctx).First(&record, recordID).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("集合记录不存在")
-		}
-		return nil, fmt.Errorf("查询集合记录失败: %w", err)
-	}
-
-	nextRecord, err := buildBaaSRecordModel(input)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
 	if err != nil {
 		return nil, err
 	}
 
+	var record model.BaaSRecord
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", recordID).
+		First(&record).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前工作空间下未找到目标集合记录")
+		}
+		return nil, fmt.Errorf("查询集合记录失败: %w", err)
+	}
+	if _, err := s.getScopedCollection(ctx, tenantCode, record.CollectionID); err != nil {
+		return nil, err
+	}
+
+	nextRecord, err := buildBaaSRecordModel(tenantCode, input)
+	if err != nil {
+		return nil, err
+	}
+
+	record.TenantCode = tenantCode
 	record.RecordKey = nextRecord.RecordKey
 	record.Title = nextRecord.Title
 	record.PayloadJSON = nextRecord.PayloadJSON
@@ -351,11 +417,27 @@ func (s *BaaSDatabaseService) DeleteRecord(
 	recordID uint,
 	collectionID uint,
 ) error {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return err
+	}
+	if _, err := s.getScopedCollection(ctx, tenantCode, collectionID); err != nil {
+		return err
+	}
+
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Delete(&model.BaaSRecord{}, recordID).Error; err != nil {
+		result := tx.
+			Where("tenant_code = ?", tenantCode).
+			Where("collection_id = ?", collectionID).
+			Delete(&model.BaaSRecord{}, recordID)
+		if result.Error != nil {
 			return fmt.Errorf("删除集合记录失败: %w", err)
 		}
+		if result.RowsAffected == 0 {
+			return newAccessError("当前工作空间下未找到目标集合记录")
+		}
 		if err := tx.Model(&model.BaaSCollection{}).
+			Where("tenant_code = ?", tenantCode).
 			Where("id = ?", collectionID).
 			Where("record_count > 0").
 			UpdateColumn("record_count", gorm.Expr("record_count - ?", 1)).Error; err != nil {
@@ -367,18 +449,28 @@ func (s *BaaSDatabaseService) DeleteRecord(
 
 // GetSummary 负责生成云端数据库管理页顶部统计信息。
 func (s *BaaSDatabaseService) GetSummary(ctx context.Context) (*BaaSDatabaseSummary, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
 	var collectionCount int64
-	if err := s.db.WithContext(ctx).Model(&model.BaaSCollection{}).Count(&collectionCount).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&model.BaaSCollection{}).
+		Where("tenant_code = ?", tenantCode).
+		Count(&collectionCount).Error; err != nil {
 		return nil, fmt.Errorf("统计云端数据库集合总数失败: %w", err)
 	}
 
 	var recordCount int64
-	if err := s.db.WithContext(ctx).Model(&model.BaaSRecord{}).Count(&recordCount).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&model.BaaSRecord{}).
+		Where("tenant_code = ?", tenantCode).
+		Count(&recordCount).Error; err != nil {
 		return nil, fmt.Errorf("统计云端数据库记录总数失败: %w", err)
 	}
 
 	var usedStorageBytes int64
 	if err := s.db.WithContext(ctx).Model(&model.BaaSRecord{}).
+		Where("tenant_code = ?", tenantCode).
 		Select("COALESCE(SUM(payload_size), 0)").
 		Scan(&usedStorageBytes).Error; err != nil {
 		return nil, fmt.Errorf("统计云端数据库已用容量失败: %w", err)
@@ -393,8 +485,14 @@ func (s *BaaSDatabaseService) GetSummary(ctx context.Context) (*BaaSDatabaseSumm
 }
 
 func (s *BaaSDatabaseService) sumCollectionStorage(ctx context.Context, collectionID uint) (int64, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return 0, err
+	}
+
 	var usedStorageBytes int64
 	if err := s.db.WithContext(ctx).Model(&model.BaaSRecord{}).
+		Where("tenant_code = ?", tenantCode).
 		Where("collection_id = ?", collectionID).
 		Select("COALESCE(SUM(payload_size), 0)").
 		Scan(&usedStorageBytes).Error; err != nil {
@@ -403,9 +501,11 @@ func (s *BaaSDatabaseService) sumCollectionStorage(ctx context.Context, collecti
 	return usedStorageBytes, nil
 }
 
-func buildBaaSCollectionModel(
+func (s *BaaSDatabaseService) buildBaaSCollectionModel(
+	ctx context.Context,
+	tenantCode string,
 	input BaaSCollectionInput,
-	defaultStorageQuotaGB int,
+	currentCollectionID uint,
 ) (*model.BaaSCollection, error) {
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
@@ -420,7 +520,7 @@ func buildBaaSCollectionModel(
 
 	storageQuotaGB := input.StorageQuotaGB
 	if storageQuotaGB <= 0 {
-		storageQuotaGB = defaultStorageQuotaGB
+		storageQuotaGB = s.databaseCapacityGB
 	}
 
 	schemaJSON := strings.TrimSpace(input.SchemaJSON)
@@ -431,7 +531,23 @@ func buildBaaSCollectionModel(
 		return nil, fmt.Errorf("集合结构定义必须是合法 JSON")
 	}
 
+	var duplicateCount int64
+	query := s.db.WithContext(ctx).
+		Model(&model.BaaSCollection{}).
+		Where("tenant_code = ?", tenantCode).
+		Where("collection_code = ?", collectionCode)
+	if currentCollectionID > 0 {
+		query = query.Where("id <> ?", currentCollectionID)
+	}
+	if err := query.Count(&duplicateCount).Error; err != nil {
+		return nil, fmt.Errorf("检查云端数据库集合编码唯一性失败: %w", err)
+	}
+	if duplicateCount > 0 {
+		return nil, fmt.Errorf("当前工作空间下集合编码已存在，请更换后重试")
+	}
+
 	return &model.BaaSCollection{
+		TenantCode:     tenantCode,
 		Name:           name,
 		CollectionCode: collectionCode,
 		Description:    strings.TrimSpace(input.Description),
@@ -440,7 +556,7 @@ func buildBaaSCollectionModel(
 	}, nil
 }
 
-func buildBaaSRecordModel(input BaaSRecordInput) (*model.BaaSRecord, error) {
+func buildBaaSRecordModel(tenantCode string, input BaaSRecordInput) (*model.BaaSRecord, error) {
 	if input.CollectionID == 0 {
 		return nil, fmt.Errorf("集合 ID 不能为空")
 	}
@@ -465,6 +581,7 @@ func buildBaaSRecordModel(input BaaSRecordInput) (*model.BaaSRecord, error) {
 
 	payloadJSON := string(input.Payload)
 	return &model.BaaSRecord{
+		TenantCode:   tenantCode,
 		CollectionID: input.CollectionID,
 		RecordKey:    recordKey,
 		Title:        title,
@@ -473,9 +590,34 @@ func buildBaaSRecordModel(input BaaSRecordInput) (*model.BaaSRecord, error) {
 	}, nil
 }
 
+func (s *BaaSDatabaseService) getScopedCollection(
+	ctx context.Context,
+	tenantCode string,
+	collectionID uint,
+) (*model.BaaSCollection, error) {
+	if collectionID == 0 {
+		return nil, fmt.Errorf("集合 ID 不能为空")
+	}
+
+	var collection model.BaaSCollection
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", collectionID).
+		First(&collection).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前工作空间下未找到目标云端数据库集合")
+		}
+
+		return nil, fmt.Errorf("查询云端数据库集合失败: %w", err)
+	}
+
+	return &collection, nil
+}
+
 func toBaaSCollectionItem(collection model.BaaSCollection, usedStorageBytes int64) BaaSCollectionItem {
 	return BaaSCollectionItem{
 		ID:               collection.ID,
+		TenantCode:       collection.TenantCode,
 		Name:             collection.Name,
 		CollectionCode:   collection.CollectionCode,
 		Description:      collection.Description,
@@ -491,6 +633,7 @@ func toBaaSCollectionItem(collection model.BaaSCollection, usedStorageBytes int6
 func toBaaSRecordItem(record model.BaaSRecord) BaaSRecordItem {
 	return BaaSRecordItem{
 		ID:           record.ID,
+		TenantCode:   record.TenantCode,
 		CollectionID: record.CollectionID,
 		RecordKey:    record.RecordKey,
 		Title:        record.Title,

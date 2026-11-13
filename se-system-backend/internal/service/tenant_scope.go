@@ -11,6 +11,13 @@ import (
 	"gorm.io/gorm"
 )
 
+type internalTenantContextKey struct{}
+
+// withInternalTenant 负责为后台任务写入受控工作空间上下文，不接受外部请求参数直接调用。
+func withInternalTenant(ctx context.Context, tenantCode string) context.Context {
+	return context.WithValue(ctx, internalTenantContextKey{}, normalizeTenantCode(tenantCode))
+}
+
 // defaultTenantCode 用于缺少工作空间上下文时的兜底租户编码。
 const defaultTenantCode = "sample-room-a"
 
@@ -21,7 +28,20 @@ func workspaceSessionKey(userID uint) string {
 
 // resolveCurrentTenantCode 负责基于当前用户会话解析工作空间编码。
 func resolveCurrentTenantCode(ctx context.Context, db *gorm.DB, redisClient *redis.Client) (string, error) {
+	// 后台调度没有登录 Claims，优先使用服务层内部写入的工作空间上下文。
+	if internalTenantCode, ok := ctx.Value(internalTenantContextKey{}).(string); ok {
+		if normalized := normalizeTenantCode(internalTenantCode); normalized != "" {
+			return normalized, nil
+		}
+	}
 	if claims, ok := auth.ClaimsFromContext(ctx); ok && claims.UserID > 0 {
+		// 主平台和子系统中间件已经校验过本次请求的最新会话，优先复用以避免重复查询。
+		if sessionUser, exists := SessionUserFromContext(ctx); exists && sessionUser.ID == claims.UserID {
+			if tenantCode := normalizeTenantCode(sessionUser.TenantCode); tenantCode != "" {
+				return tenantCode, nil
+			}
+		}
+
 		// 优先读取当前用户会话缓存的工作空间，避免继续依赖全局激活租户。
 		if redisClient != nil {
 			if tenantCode, err := redisClient.Get(ctx, workspaceSessionKey(claims.UserID)).Result(); err == nil {

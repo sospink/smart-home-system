@@ -40,7 +40,7 @@ const themeColor = ref(designStore.getAppTheme)
 
 const statusDesc = ref('')
 const descType = ref('')
-let setTimeoutIns: NodeJS.Timeout = setTimeout(() => {})
+let setTimeoutIns: ReturnType<typeof setTimeout> = setTimeout(() => {})
 
 const statusDescObj = {
   [SyncEnum.PENDING]: {

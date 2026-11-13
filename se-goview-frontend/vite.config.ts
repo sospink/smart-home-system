@@ -4,7 +4,6 @@ import { resolve } from 'path'
 import { OUTPUT_DIR, brotliSize, chunkSizeWarningLimit, terserOptions, rollupOptions } from './build/constant'
 import viteCompression from 'vite-plugin-compression'
 import { axiosPre } from './src/settings/httpSetting'
-import { viteMockServe } from 'vite-plugin-mock'
 import monacoEditorPlugin from 'vite-plugin-monaco-editor'
 
 function pathResolve(dir: string) {
@@ -46,7 +45,8 @@ export default ({ mode }) => {
   // 开发服务器配置
   server: {
     host: true,
-    open: true,
+    // 本地联调统一使用 Codex 内置浏览器，不主动唤起系统默认浏览器。
+    open: false,
     port: Number(env.VITE_DEV_PORT || 3001),
     proxy: {
       [axiosPre]: {
@@ -72,17 +72,6 @@ export default ({ mode }) => {
     }),
     monacoEditorPlugin({
       languageWorkers: ['editorWorkerService', 'typescript', 'json', 'html']
-    }),
-    viteMockServe({
-      mockPath: '/src/api/mock',
-      // 开发打包开关
-      localEnabled: true,
-      // 生产打包开关
-      prodEnabled: true,
-      // 打开后，可以读取 ts 文件模块。 请注意，打开后将无法监视.js 文件
-      supportTs: true,
-      // 监视文件更改
-      watchFiles: true
     }),
     // 压缩
     viteCompression({

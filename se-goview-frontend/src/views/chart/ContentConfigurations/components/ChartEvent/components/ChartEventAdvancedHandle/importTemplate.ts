@@ -25,14 +25,6 @@ e.el.addEventListener('click', () => {
 }, false)
 `
 
-// 异步引入
-const importTemplateString = `
-await import('https://lf3-cdn-tos.bytecdntp.com/cdn/expire-1-M/lodash.js/4.17.21/lodash.js')
-
-// lodash 默认赋值给 "_"
-console.log('isEqual', _.isEqual(['1'], ['1']))
-`
-
 // 修改图表 tooltip
 const tooltipTemplateString =
   `
@@ -49,8 +41,7 @@ chart.setOption({
   '`' +
   `
         <div>
-          <img src="https://portrait.gitee.com/uploads/avatars/user/1654/4964818_MTrun_1653229420.png!avatar30">
-          <b><a href="https://gitee.com/dromara/go-view">《这是一个自定义的tooltip》</a></b>
+          <b>自定义数据提示</b>
         <div>
         <div style='border-radius:35px;color:#666'>
         ` +
@@ -165,10 +156,6 @@ export const templateList = [
   {
     description: '获取 nodeModules 实例',
     code: nodeModulesTemplateString
-  },
-  {
-    description: '获取远程 CDN 库',
-    code: importTemplateString
   },
   {
     description: '设置文字组件点击事件',

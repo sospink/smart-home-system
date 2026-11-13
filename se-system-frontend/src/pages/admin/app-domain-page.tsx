@@ -8,18 +8,22 @@ import {
   ProFormSelect,
   ProFormText,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useQuery } from "@tanstack/react-query";
-import { Alert, Button, Descriptions, Empty, QRCode, Space, Tag, Typography, message } from "antd";
-import { useMemo, useState } from "react";
+import { Alert, App, Button, Descriptions, Empty, QRCode, Space, Tag, Typography } from "antd";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { chooseExternalNavigation } from "../../lib/external-navigation";
+import { getPlatformConnectivitySnapshot, isPlatformQueryDataFresh, subscribePlatformConnectivity } from "../../lib/platform-connectivity";
 import { getRequestErrorDescription } from "../../lib/request";
-import { listProjects } from "../../services/projects";
+import { getProjectOptionsQueryKey, listProjects, projectOptionsStaleTime } from "../../services/projects";
 import { listReleases } from "../../services/releases";
+import { useAuthStore } from "../../stores/auth-store";
 import type { AppReleaseItem } from "../../types/api";
 
 interface DomainFilters {
@@ -64,27 +68,44 @@ function renderPublishTarget(target: AppReleaseItem["publish_target"]) {
 
 // 合同第33条：发布应用后必须展示自动分配的访问域名和独立访问地址。
 export function AppDomainPage() {
+  const { message, modal } = App.useApp();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const [filters, setFilters] = useState<DomainFilters>({
-    ...initialFilters,
-    projectId: searchParams.get("projectId")
-      ? Number(searchParams.get("projectId"))
-      : undefined,
-  });
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tenantCode = useAuthStore((state) => state.user?.tenant_code);
+  const requestedProjectId = Number(searchParams.get("projectId"));
+  const [initialProjectId] = useState(() => Number.isSafeInteger(requestedProjectId) && requestedProjectId > 0
+    ? requestedProjectId
+    : undefined);
+  const filterInitialValues = useMemo(
+    () => ({ ...initialFilters, projectId: initialProjectId }),
+    [initialProjectId],
+  );
+
+  const handleOpenURL = (url: string) => {
+    chooseExternalNavigation(modal, url, "访问地址");
+  };
+  const [filters, setFilters] = useState<DomainFilters>(filterInitialValues);
   const [pagination, setPagination] = useState<DomainPagination>({
     current: 1,
     pageSize: 8,
   });
   const [selectedReleaseId, setSelectedReleaseId] = useState<number>();
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
 
   const projectsQuery = useQuery({
-    queryKey: ["project-options"],
+    queryKey: getProjectOptionsQueryKey(tenantCode),
     queryFn: () =>
       listProjects({
         page: 1,
-        pageSize: 50,
+        pageSize: 100,
       }),
+    enabled: platformReachable,
+    staleTime: projectOptionsStaleTime,
   });
 
   const releasesQuery = useQuery({
@@ -94,33 +115,50 @@ export function AppDomainPage() {
         page: pagination.current,
         pageSize: pagination.pageSize,
         projectId: filters.projectId,
+        status: "success",
         publishTarget: filters.publishTarget,
         keyword: filters.keyword,
       }),
+    enabled: platformReachable,
   });
 
-  const releaseItems = releasesQuery.data?.items ?? [];
+  const releaseQueryFresh = isPlatformQueryDataFresh(releasesQuery.dataUpdatedAt, connectivity.lastRecoveredAt);
+  const projectQueryFresh = isPlatformQueryDataFresh(projectsQuery.dataUpdatedAt, connectivity.lastRecoveredAt);
+  const releaseDataUnavailable = releasesQuery.isError || !platformReachable || !releaseQueryFresh;
+  const projectOptionsUnavailable = projectsQuery.isError || !platformReachable || !projectQueryFresh;
+  const releaseItems = releaseDataUnavailable ? [] : releasesQuery.data?.items ?? [];
   const selectedRelease =
     releaseItems.find((item) => item.id === selectedReleaseId) ?? releaseItems[0];
   const cloudCount = releaseItems.filter((item) => item.publish_target === "cloud").length;
   const localCount = releaseItems.filter((item) => item.publish_target === "local").length;
   const projectCount = new Set(releaseItems.map((item) => item.project_id)).size;
+  const releaseStatsUnavailable = releaseDataUnavailable || !releasesQuery.data;
 
   const projectOptions = useMemo(
     () =>
-      (projectsQuery.data?.items ?? []).map((project) => ({
+      (projectOptionsUnavailable ? [] : projectsQuery.data?.items ?? []).map((project) => ({
         label: `${project.name}（${project.project_code}）`,
         value: project.id,
       })),
-    [projectsQuery.data],
+    [projectOptionsUnavailable, projectsQuery.data],
   );
 
   const handleCopy = async (value: string, successText: string) => {
+    if (!value?.trim()) {
+      message.warning("当前没有可复制的域名");
+      return;
+    }
+
     try {
-      await navigator.clipboard.writeText(value);
+      const copied = await copyTextToClipboard(value);
+      if (!copied) {
+        message.error("复制失败，请检查浏览器剪贴板权限后重试");
+        return;
+      }
+
       message.success(successText);
     } catch {
-      message.error("复制失败，请重试");
+      message.error("复制失败，请检查浏览器剪贴板权限后重试");
     }
   };
 
@@ -128,14 +166,14 @@ export function AppDomainPage() {
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <div className="table-summary">
         <StatisticCard
-          statistic={{ title: "域名记录数", value: releasesQuery.data?.total ?? 0, suffix: "条" }}
+          statistic={{ title: "域名记录数", value: releasesQuery.data?.total ?? 0, suffix: releaseStatsUnavailable ? undefined : "条", formatter: releaseStatsUnavailable ? () => "-" : undefined }}
         />
-        <StatisticCard statistic={{ title: "云端域名", value: cloudCount, suffix: "条" }} />
-        <StatisticCard statistic={{ title: "本地域名", value: localCount, suffix: "条" }} />
-        <StatisticCard statistic={{ title: "覆盖项目", value: projectCount, suffix: "个" }} />
+        <StatisticCard statistic={{ title: "当前页云端域名", value: cloudCount, suffix: releaseStatsUnavailable ? undefined : "条", formatter: releaseStatsUnavailable ? () => "-" : undefined }} />
+        <StatisticCard statistic={{ title: "当前页本地域名", value: localCount, suffix: releaseStatsUnavailable ? undefined : "条", formatter: releaseStatsUnavailable ? () => "-" : undefined }} />
+        <StatisticCard statistic={{ title: "当前页覆盖项目", value: projectCount, suffix: releaseStatsUnavailable ? undefined : "个", formatter: releaseStatsUnavailable ? () => "-" : undefined }} />
       </div>
 
-      {projectsQuery.isError ? (
+      {platformReachable && projectsQuery.isError ? (
         <Alert
           showIcon
           type="error"
@@ -144,10 +182,11 @@ export function AppDomainPage() {
             projectsQuery.error,
             "当前无法获取应用项目列表，请稍后刷新重试。",
           )}
+          action={<Button onClick={() => void projectsQuery.refetch()}>重新加载</Button>}
         />
       ) : null}
 
-      {releasesQuery.isError ? (
+      {platformReachable && releasesQuery.isError ? (
         <Alert
           showIcon
           type="error"
@@ -156,6 +195,7 @@ export function AppDomainPage() {
             releasesQuery.error,
             "当前无法获取域名分配记录，请稍后刷新重试。",
           )}
+          action={<Button onClick={() => void releasesQuery.refetch()}>重新加载</Button>}
         />
       ) : null}
 
@@ -166,6 +206,7 @@ export function AppDomainPage() {
             <Space size={8}>
               <Button
                 icon={<CopyOutlined />}
+                disabled={releaseDataUnavailable}
                 onClick={() => void handleCopy(selectedRelease.domain, "复制独立域名成功")}
               >
                 复制域名
@@ -173,9 +214,8 @@ export function AppDomainPage() {
               <Button
                 type="primary"
                 icon={<LinkOutlined />}
-                onClick={() =>
-                  window.open(selectedRelease.access_url, "_blank", "noopener,noreferrer")
-                }
+                disabled={releaseDataUnavailable}
+                onClick={() => handleOpenURL(selectedRelease.access_url)}
               >
                 打开访问地址
               </Button>
@@ -186,7 +226,7 @@ export function AppDomainPage() {
         {!selectedRelease ? (
           <Empty
             image={Empty.PRESENTED_IMAGE_SIMPLE}
-            description="当前还没有可用的域名分配记录，请先完成一次应用发布。"
+            description={releaseDataUnavailable ? "平台服务暂不可达，正在等待自动恢复" : "当前还没有可用的域名分配记录，请先完成一次应用发布。"}
           />
         ) : (
           <div className="package-preview">
@@ -262,26 +302,27 @@ export function AppDomainPage() {
         )}
       </ProCard>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          initialValues={filters}
-          submitter={{
-            searchConfig: {
-              submitText: "域名筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      <StandardFilterCard
+        title="域名筛选"
+        initialValues={filterInitialValues}
+        onFinish={async (values) => {
+            const projectId = values.projectId ? Number(values.projectId) : undefined;
             setFilters({
-              projectId: values.projectId ? Number(values.projectId) : undefined,
+              projectId,
               publishTarget: values.publishTarget ?? "",
               keyword: values.keyword ?? "",
             });
+            const nextSearchParams = new URLSearchParams(searchParams);
+            if (projectId) {
+              nextSearchParams.set("projectId", String(projectId));
+            } else {
+              nextSearchParams.delete("projectId");
+            }
+            setSearchParams(nextSearchParams, { replace: true });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-        >
+        }}
+      >
           <ProFormSelect
             name="projectId"
             label="所属项目"
@@ -303,14 +344,13 @@ export function AppDomainPage() {
             label="关键字"
             placeholder="发布编号 / 项目名称 / 独立域名"
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProTable<AppReleaseItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={releasesQuery.isLoading}
+        loading={platformReachable && (releasesQuery.isLoading || releasesQuery.isFetching)}
         dataSource={releaseItems}
         headerTitle="域名分配记录"
         scroll={{ x: "max-content", scrollToFirstRowOnChange: true }}
@@ -318,14 +358,14 @@ export function AppDomainPage() {
           onClick: () => setSelectedReleaseId(record.id),
         })}
         locale={{
-          emptyText: releasesQuery.isLoading
-            ? "域名分配记录加载中"
+          emptyText: releaseDataUnavailable
+            ? "平台服务暂不可达，正在等待自动恢复"
             : "当前筛选条件下暂无可用的域名分配记录。",
         }}
         pagination={{
           current: pagination.current,
           pageSize: pagination.pageSize,
-          total: releasesQuery.data?.total ?? 0,
+          total: releaseDataUnavailable ? 0 : releasesQuery.data?.total ?? 0,
           position: ["bottomRight"],
           showSizeChanger: true,
           onChange: (page, pageSize) =>
@@ -393,22 +433,23 @@ export function AppDomainPage() {
               <div className="table-inline-actions">
                 <Button
                   size="small"
-                  type="link"
+                  type="primary"
+                  disabled={releaseDataUnavailable}
                   onClick={() => void handleCopy(record.domain, "复制独立域名成功")}
                 >
                   复制域名
                 </Button>
                 <Button
                   size="small"
-                  type="link"
+                  disabled={releaseDataUnavailable}
                   onClick={() => setSelectedReleaseId(record.id)}
                 >
                   查看详情
                 </Button>
                 <Button
                   size="small"
-                  type="link"
                   icon={<ShareAltOutlined />}
+                  disabled={releaseDataUnavailable}
                   onClick={() => navigate(`/admin/apps/share?projectId=${record.project_id}`)}
                 >
                   去分享页

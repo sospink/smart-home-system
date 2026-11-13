@@ -8,6 +8,7 @@ import { ResultEnum } from '@/enums/httpEnum'
 // 数据初始化
 export const useDataListInit = () => {
   const loading = ref(true)
+  const errorMessage = ref('')
 
   const paginat = reactive({
     // 当前页数
@@ -15,7 +16,7 @@ export const useDataListInit = () => {
     // 每页值
     limit: 12,
     // 总数
-    count: 10
+    count: 0
   })
 
   const list = ref<ChartList>([])
@@ -23,18 +24,24 @@ export const useDataListInit = () => {
   // 数据请求
   const fetchList = async () => {
     loading.value = true
-    const res = await projectListApi({
-      page: paginat.page,
-      limit: paginat.limit
-    })
-    if (res && res.data) {
+    errorMessage.value = ''
+    try {
+      const res = await projectListApi({
+        page: paginat.page,
+        limit: paginat.limit
+      })
+      if (!res || !res.data) {
+        errorMessage.value = '项目列表加载失败，请稍后重试'
+        return
+      }
+
       const projectList = Array.isArray((res.data as any).list) ? (res.data as any).list : res.data
       const total = (res.data as any).total ?? (res as any).count ?? 0
       paginat.count = total
       list.value = projectList.map(e => {
         const { id, projectName, state, createTime, indexImage, createUserId } = e
         return {
-          id: id,
+          id,
           title: projectName,
           createId: createUserId,
           time: createTime,
@@ -42,24 +49,22 @@ export const useDataListInit = () => {
           release: state !== -1
         }
       })
-      setTimeout(() => {
-        loading.value = false
-      }, 500)
-      return
+    } finally {
+      loading.value = false
     }
-    httpErrorHandle()
   }
 
   // 修改页数
   const changePage = (_page: number) => {
     paginat.page = _page
-    fetchList()
+    void fetchList()
   }
 
   // 修改大小
   const changeSize = (_size: number) => {
     paginat.limit = _size
-    fetchList()
+    paginat.page = 1
+    void fetchList()
   }
 
   // 删除处理
@@ -78,7 +83,10 @@ export const useDataListInit = () => {
       promiseResCallback: (res: any) => {
         if (res.code === ResultEnum.SUCCESS) {
           window['$message'].success(window['$t']('global.r_delete_success'))
-          fetchList()
+          if (list.value.length === 1 && paginat.page > 1) {
+            paginat.page -= 1
+          }
+          void fetchList()
           return
         }
         httpErrorHandle()
@@ -87,7 +95,7 @@ export const useDataListInit = () => {
   }
 
   // 发布处理
-  const releaseHandle = async (cardData: Chartype, index: number) => {
+  const releaseHandle = async (cardData: Chartype) => {
     const { id, release } = cardData
     const res = await changeProjectReleaseApi({
       id: id,
@@ -96,7 +104,7 @@ export const useDataListInit = () => {
     })
     if (res && res.code === ResultEnum.SUCCESS) {
       list.value = []
-      fetchList()
+      void fetchList()
       // 发布 -> 未发布
       if (release) {
         window['$message'].success(window['$t']('global.r_unpublish_success'))
@@ -110,10 +118,11 @@ export const useDataListInit = () => {
   }
 
   // 立即请求
-  fetchList()
+  void fetchList()
 
   return {
     loading,
+    errorMessage,
     paginat,
     list,
     fetchList,

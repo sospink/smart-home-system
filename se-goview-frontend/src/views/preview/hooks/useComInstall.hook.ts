@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { ChartEditStorageType } from '../index.d'
 import { CreateComponentType, CreateComponentGroupType } from '@/packages/index.d'
 import { fetchChartComponent } from '@/packages/index'
@@ -29,6 +29,9 @@ export const useComInstall = (localStorageInfo: ChartEditStorageType) => {
       show.value = true
     }
   }, 200)
+
+  // 预览提前退出或初始化失败时释放轮询，避免后台标签长期空转。
+  onBeforeUnmount(() => clearInterval(intervalTiming))
 
   return {
     show

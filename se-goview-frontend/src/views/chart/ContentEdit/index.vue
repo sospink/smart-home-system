@@ -52,7 +52,10 @@
               >
                 <component
                   class="edit-content-chart"
-                  :class="animationsClass(item.styles.animations)"
+                  :class="[
+                    animationsClass(item.styles.animations),
+                    { 'platform-echarts-panel': isPlatformEcharts(item) }
+                  ]"
                   :is="item.chartConfig.chartKey"
                   :chartConfig="item"
                   :themeSetting="themeSetting"
@@ -86,7 +89,7 @@
 import { onMounted, computed, provide, watch } from 'vue'
 import { chartColors } from '@/settings/chartThemes/index'
 import { MenuEnum } from '@/enums/editPageEnum'
-import { CreateComponentType, CreateComponentGroupType } from '@/packages/index.d'
+import { ChartFrameEnum, CreateComponentType, CreateComponentGroupType } from '@/packages/index.d'
 import {
   animationsClass,
   getFilterStyle,
@@ -116,7 +119,11 @@ import { EditTools } from './components/EditTools'
 
 const chartEditStore = useChartEditStore()
 const { handleContextMenu } = useContextMenu()
-const { dataSyncFetch, intervalDataSyncUpdate } = useSync()
+const { intervalDataSyncUpdate } = useSync()
+
+const isPlatformEcharts = (item: CreateComponentType) => {
+  return item.chartConfig.chartFrame === ChartFrameEnum.ECHARTS && item.request.platformDataSource?.enabled === true
+}
 
 // 加入网页关闭提示
 addWindowUnload()
@@ -197,8 +204,6 @@ useInitVChartsTheme(chartEditStore)
 onMounted(() => {
   // 键盘事件
   useAddKeyboard()
-  // 获取数据
-  dataSyncFetch()
   // 定时更新数据
   // intervalDataSyncUpdate()
 })
@@ -220,6 +225,13 @@ onMounted(() => {
     .edit-content-chart {
       position: absolute;
       overflow: hidden;
+    }
+
+    .platform-echarts-panel {
+      border: 1px solid rgba(74, 144, 226, 0.28);
+      border-radius: 4px;
+      background: linear-gradient(180deg, rgba(17, 43, 82, 0.82), rgba(7, 23, 46, 0.74));
+      box-shadow: inset 0 1px 0 rgba(100, 205, 255, 0.06);
     }
   }
 }

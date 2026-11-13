@@ -1,7 +1,6 @@
 import { useRoute } from 'vue-router'
 import { ResultEnum, RequestHttpHeaderEnum } from '@/enums/httpEnum'
 import { ErrorPageNameMap, PageEnum, PreviewEnum } from '@/enums/pageEnum'
-import { docPath, giteeSourceCodePath } from '@/settings/pathConst'
 import { SystemStoreEnum, SystemStoreUserInfoEnum } from '@/store/modules/systemStore/systemStore.d'
 import { StorageEnum } from '@/enums/storageEnum'
 import { clearLocalStorage, getLocalStorage, clearCookie } from './storage'
@@ -17,21 +16,24 @@ import { logoutApi } from '@/api/path'
 export const routerTurnByName = (
   pageName: string,
   isReplace?: boolean,
-  windowOpen?: boolean
+  windowOpen?: boolean,
+  params?: Record<string, string | number>
 ) => {
   if (windowOpen) {
-    const path = fetchPathByName(pageName, 'href')
-    openNewWindow(path)
+    const path = fetchPathByName(pageName, 'href', params)
+    if (path) openNewWindow(path)
     return
   }
   if (isReplace) {
     router.replace({
       name: pageName,
+      params,
     })
     return
   }
   router.push({
     name: pageName,
+    params,
   })
 }
 
@@ -40,10 +42,15 @@ export const routerTurnByName = (
  * @param pageName
  * @param pageName
  */
-export const fetchPathByName = (pageName: string, p?: string) => {
+export const fetchPathByName = (
+  pageName: string,
+  p?: string,
+  params?: Record<string, string | number>
+) => {
   try {
     const pathData = router.resolve({
       name: pageName,
+      params,
     })
     return p ? (pathData as any)[p] : pathData
   } catch (error) {
@@ -64,7 +71,7 @@ export const routerTurnByPath = (
   isReplace?: boolean,
   windowOpen?: boolean
 ) => {
-  let fullPath = ''
+  let fullPath = path
   if (query?.length) {
     fullPath = `${path}/${query.join('/')}`
   }
@@ -123,23 +130,13 @@ export const logout = async () => {
  * @param url
  */
 export const openNewWindow = (url: string) => {
-  return window.open(url, '_blank')
-}
-
-/**
- * * 打开项目文档
- * @param url
- */
-export const openDoc = () => {
-  openNewWindow(docPath)
-}
-
-/**
- * * 打开码云仓库地址
- * @param url
- */
-export const openGiteeSourceCode = () => {
-  openNewWindow(giteeSourceCodePath)
+  const targetWindow = window.open(url, '_blank')
+  if (targetWindow) {
+    targetWindow.opener = null
+    return targetWindow
+  }
+  window.location.assign(url)
+  return null
 }
 
 /**
@@ -206,9 +203,11 @@ export const loginCheck = () => {
  * * 预览地址
  * @returns 
  */
- export const previewPath = (id?: string | number) => {
+export const previewPath = (id?: string | number) => {
   const { origin, pathname } = document.location
-  const path = fetchPathByName(PreviewEnum.CHART_PREVIEW_NAME, 'href')
-  const previewPath = `${origin}${pathname}${path}/${id || fetchRouteParamsLocation()}`
-  return previewPath
+  const projectId = id || fetchRouteParamsLocation()
+  const path = fetchPathByName(PreviewEnum.CHART_PREVIEW_NAME, 'href', {
+    id: projectId
+  })
+  return path ? `${origin}${pathname}${path}` : ''
 }

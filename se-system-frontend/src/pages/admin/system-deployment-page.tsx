@@ -7,16 +7,17 @@ import {
 } from "@ant-design/icons";
 import {
   ProCard,
-  ProDescriptions,
   ProTable,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useQuery } from "@tanstack/react-query";
-import { App, Button, Empty, Segmented, Space, Tag, Timeline, Typography } from "antd";
+import { Alert, App, Button, Descriptions, Empty, Segmented, Space, Tag, Timeline, Typography } from "antd";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { copyTextToClipboard } from "../../lib/clipboard";
+import { getRequestErrorDescription } from "../../lib/request";
 import { exportBaaSDeployProfile, getBaaSDeployProfiles } from "../../services/baas";
 import type { BaaSDeployProfile } from "../../types/api";
 
@@ -49,12 +50,13 @@ export function SystemDeploymentPage() {
   }, [deployQuery.data, target]);
 
   const handleCopy = async (value: string, successText: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const copied = await copyTextToClipboard(value);
+    if (copied) {
       message.success(successText);
-    } catch {
-      message.error("复制失败，请稍后重试");
+      return;
     }
+
+    message.error("复制失败，请手动选择内容");
   };
 
   const handleExport = async (type: "compose" | "env") => {
@@ -85,16 +87,26 @@ export function SystemDeploymentPage() {
         <StatisticCard
           statistic={{
             title: "数据库容量",
-            value: `${profile?.database_capacity_gb ?? 10} GB`,
+            value: profile ? `${profile.database_capacity_gb} GB` : "-",
           }}
         />
         <StatisticCard
           statistic={{
             title: "对象存储容量",
-            value: `${profile?.object_storage_capacity_gb ?? 50} GB`,
+            value: profile ? `${profile.object_storage_capacity_gb} GB` : "-",
           }}
         />
       </div>
+
+      {deployQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="部署模式配置加载失败"
+          description={getRequestErrorDescription(deployQuery.error, "当前无法获取本地化与云端部署配置，请稍后重试。")}
+          action={<Button onClick={() => void deployQuery.refetch()}>重新加载</Button>}
+        />
+      ) : null}
 
       <ProCard
         title="部署模式配置"
@@ -110,42 +122,41 @@ export function SystemDeploymentPage() {
         }
       >
         {!profile ? (
-          <Empty description="暂未获取到部署模式配置，请稍后刷新重试。" />
+          <Empty description={deployQuery.isLoading ? "部署模式配置加载中" : "暂未获取到部署模式配置"} />
         ) : (
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
-            <ProDescriptions
+            <Descriptions
               column={2}
-              dataSource={profile}
-              columns={[
+              items={[
                 {
-                  title: "方案名称",
-                  dataIndex: "name",
-                  render: (_, record) => <HorizontalText value={record.name} strong maxWidth={260} />,
+                  key: "name",
+                  label: "方案名称",
+                  children: <HorizontalText value={profile.name} strong maxWidth={260} />,
                 },
                 {
-                  title: "当前模式",
-                  dataIndex: "target",
-                  render: (_, record) => (
-                    <Tag color={record.target === "local" ? "gold" : "blue"}>
-                      {record.target === "local" ? "本地化部署" : "云端部署"}
+                  key: "target",
+                  label: "当前模式",
+                  children: (
+                    <Tag color={profile.target === "local" ? "gold" : "blue"}>
+                      {profile.target === "local" ? "本地化部署" : "云端部署"}
                     </Tag>
                   ),
                 },
                 {
-                  title: "适用说明",
-                  dataIndex: "description",
+                  key: "description",
+                  label: "适用说明",
                   span: 2,
-                  render: (_, record) => <HorizontalText value={record.description} maxWidth={820} />,
+                  children: <HorizontalText value={profile.description} maxWidth={820} />,
                 },
                 {
-                  title: "启动命令",
-                  dataIndex: "start_command",
-                  render: (_, record) => <HorizontalText value={record.start_command} copyable maxWidth={340} />,
+                  key: "start_command",
+                  label: "启动命令",
+                  children: <HorizontalText value={profile.start_command} copyable maxWidth={340} />,
                 },
                 {
-                  title: "云函数时限",
-                  dataIndex: "max_function_timeout_seconds",
-                  render: (_, record) => <HorizontalText value={`${record.max_function_timeout_seconds} 秒`} />,
+                  key: "max_function_timeout_seconds",
+                  label: "云函数时限",
+                  children: <HorizontalText value={`${profile.max_function_timeout_seconds} 秒`} />,
                 },
               ]}
             />
@@ -173,8 +184,8 @@ export function SystemDeploymentPage() {
                     已支持 MySQL / Redis / MinIO 组合部署
                   </Tag>
                   <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                    当前平台默认推荐“核心服务先落地，重型中间件分阶段后置”的交付策略，
-                    先完成管理控制台、工作台、模板库、BaaS 与数据服务闭环，再进入数字大屏与真实设备接入阶段。
+                    当前交付配置覆盖主平台、Amis 低代码、GoView 大屏及 BaaS 核心服务，
+                    真实设备通过 Home Assistant 接入；MQTT、Zigbee2MQTT 等现场协议服务按实际硬件环境启用。
                   </Typography.Paragraph>
                   <Button
                     icon={<LinkOutlined />}

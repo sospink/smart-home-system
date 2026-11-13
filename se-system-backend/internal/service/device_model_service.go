@@ -318,7 +318,7 @@ func (s *DeviceModelService) countBoundDevices(
 	var total int64
 	if err := s.db.WithContext(ctx).
 		Model(&model.Device{}).
-		Where("tenant_code = ? AND category = ?", definition.TenantCode, definition.Category).
+		Where("tenant_code = ? AND model_code = ?", definition.TenantCode, definition.ModelCode).
 		Count(&total).Error; err != nil {
 		return 0, fmt.Errorf("统计设备模型绑定设备数失败: %w", err)
 	}

@@ -37,13 +37,12 @@
 <script lang="ts" setup>
 import { ref, watch, shallowRef } from 'vue'
 import { icon } from '@/plugins'
-import { PageEnum, ChartEnum } from '@/enums/pageEnum'
+import { ChartEnum } from '@/enums/pageEnum'
 import { ResultEnum } from '@/enums/httpEnum'
-import { fetchPathByName, routerTurnByPath, renderLang, getUUID } from '@/utils'
+import { routerTurnByName, renderLang, getUUID } from '@/utils'
 import { createProjectApi } from '@/api/path'
 
 const { FishIcon, CloseIcon } = icon.ionicons5
-const { StoreIcon, ObjectStorageIcon } = icon.carbon
 const showRef = ref(false)
 
 const emit = defineEmits(['close'])
@@ -57,18 +56,6 @@ const typeList = shallowRef([
     key: ChartEnum.CHART_HOME_NAME,
     icon: FishIcon,
     disabled: false
-  },
-  {
-    title: renderLang('project.my_template'),
-    key: PageEnum.BASE_HOME_TEMPLATE_NAME,
-    icon: ObjectStorageIcon,
-    disabled: true
-  },
-  {
-    title: renderLang('project.template_market'),
-    key: PageEnum.BASE_HOME_TEMPLATE_MARKET_NAME,
-    icon: StoreIcon,
-    disabled: true
   }
 ])
 
@@ -99,8 +86,7 @@ const btnHandle = async (key: string) => {
           window['$message'].success(window['$t']('project.create_success'))
 
           const { id } = res.data
-          const path = fetchPathByName(ChartEnum.CHART_HOME_NAME, 'href')
-          routerTurnByPath(path, [id], undefined, true)
+          routerTurnByName(ChartEnum.CHART_HOME_NAME, false, false, { id })
           closeHandle()
         }
       } catch (error) {

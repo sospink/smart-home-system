@@ -67,7 +67,7 @@ export const SMART_HOME_API_PRESETS: SmartHomeAPIPreset[] = [
     label: '数据可视化目录',
     method: 'GET',
     api: '/api/v1/data/visualization',
-    description: '读取不少于 10 种图表类型的可视化配置与示例数据。',
+    description: '读取不少于 10 种图表类型的可视化配置与当前工作空间真实遥测。',
     publicReadable: true
   },
   {
@@ -92,36 +92,140 @@ interface ApiResponse<T> {
   message: string;
 }
 
+interface ApiErrorPayload {
+  message?: string;
+  msg?: string;
+}
+
 export const apiClient = axios.create({
   baseURL: '/api/amis',
   timeout: 20000,
-  withCredentials: true
+  withCredentials: true,
+  headers: {
+    Accept: 'application/json'
+  }
+});
+
+let amisAccessToken = '';
+const amisTokenStorageKey = 'smart-home-amis-token';
+export const amisSessionExpiredEvent = 'smart-home-amis-session-expired';
+
+export function readAmisAccessToken() {
+  if (amisAccessToken) {
+    return amisAccessToken;
+  }
+
+  try {
+    amisAccessToken = window.sessionStorage.getItem(amisTokenStorageKey) || '';
+  } catch {
+    amisAccessToken = '';
+  }
+
+  return amisAccessToken;
+}
+
+export function setAmisAccessToken(token: string) {
+  amisAccessToken = token;
+  if (!amisAccessToken) {
+    return;
+  }
+
+  try {
+    window.sessionStorage.setItem(amisTokenStorageKey, amisAccessToken);
+  } catch {
+    // 浏览器禁用 sessionStorage 时仍保留内存态 Token，保证本次 SSO 跳转可用。
+  }
+}
+
+export function clearAmisAccessToken() {
+  amisAccessToken = '';
+
+  try {
+    window.sessionStorage.removeItem(amisTokenStorageKey);
+  } catch {
+    // 浏览器禁用 sessionStorage 时只清理内存态 Token。
+  }
+}
+
+export function notifyAmisSessionExpired() {
+  clearAmisAccessToken();
+  window.dispatchEvent(new Event(amisSessionExpiredEvent));
+}
+
+function persistAmisToken(result: AmisSessionResult) {
+  setAmisAccessToken(result.token.tokenValue || '');
+}
+
+apiClient.interceptors.request.use(config => {
+  const token = readAmisAccessToken();
+  if (token) {
+    config.headers = config.headers || {};
+    config.headers['amis-token'] = token;
+  }
+
+  return config;
 });
 
 export async function request<T>(
   url: string,
   config?: AxiosRequestConfig
 ): Promise<T> {
-  const response = await apiClient.request<ApiResponse<T>>({
-    url,
-    ...config
-  });
+  try {
+    const response = await apiClient.request<ApiResponse<T>>({
+      url,
+      ...config
+    });
 
-  if (response.data.code !== 200) {
-    throw new Error(response.data.message || '请求失败');
+    if (response.data.code !== 200) {
+      throw new Error(response.data.message || '平台接口请求失败');
+    }
+
+    return response.data.data;
+  } catch (error) {
+    if (error instanceof Error && !axios.isAxiosError(error)) {
+      throw error;
+    }
+
+    if (axios.isAxiosError(error)) {
+      const payload = error.response?.data as ApiErrorPayload | undefined;
+      const message = payload?.message || payload?.msg;
+      if (error.response?.status === 401) {
+        notifyAmisSessionExpired();
+        throw new Error('当前会话已过期，请从主平台重新打开低代码工作台');
+      }
+      if (message) {
+        throw new Error(message);
+      }
+      if (!error.response) {
+        throw new Error('无法连接平台后端，请检查服务状态和网络连接');
+      }
+      throw new Error(`平台接口请求失败：HTTP ${error.response.status}`);
+    }
+
+    throw new Error('平台接口请求失败');
   }
-
-  return response.data.data;
 }
 
 export function getSession() {
   return request<AmisSessionResult>('/sys/session', {method: 'get'});
 }
 
+export function restoreAmisTokenFromSearch(searchParams: URLSearchParams) {
+  const token = searchParams.get('amisToken') || '';
+  if (token) {
+    setAmisAccessToken(token);
+  }
+
+  return readAmisAccessToken();
+}
+
 export function consumeSSOTicket(ticket: string) {
   return request<AmisSessionResult>('/sys/sso-login', {
     method: 'post',
     data: {ticket}
+  }).then(result => {
+    persistAmisToken(result);
+    return result;
   });
 }
 

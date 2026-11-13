@@ -1,64 +1,93 @@
+import { lazy, Suspense, type ComponentType } from "react";
 import {
   Navigate,
   RouterProvider,
   createBrowserRouter,
+  type RouteObject,
 } from "react-router-dom";
+import { Spin } from "antd";
 
 import { appMenuItems, flattenMenuItems } from "../config/menu";
 import { ConsoleLayout } from "../layouts/console-layout";
-import { AdminHomePage } from "../pages/admin/admin-home-page";
-import { AppProjectsPage } from "../pages/admin/app-projects-page";
-import { AppDomainPage } from "../pages/admin/app-domain-page";
-import { AppPackagesPage } from "../pages/admin/app-packages-page";
-import { AppPublishPage } from "../pages/admin/app-publish-page";
-import { AppSharePage } from "../pages/admin/app-share-page";
-import { AppVersionsPage } from "../pages/admin/app-versions-page";
-import { ApiDocsPage } from "../pages/admin/api-docs-page";
-import { ApiDebuggerPage } from "../pages/admin/api-debugger-page";
-import { ApiMQTTPage } from "../pages/admin/api-mqtt-page";
-import { ApiOverviewPage } from "../pages/admin/api-overview-page";
-import { ApiRestPage } from "../pages/admin/api-rest-page";
-import { ApiWebSocketPage } from "../pages/admin/api-websocket-page";
-import { AuditLogPage } from "../pages/admin/audit-log-page";
-import { BaaSDatabasePage } from "../pages/admin/baas-database-page";
-import { BaaSDeployPage } from "../pages/admin/baas-deploy-page";
-import { BaaSFunctionsPage } from "../pages/admin/baas-functions-page";
-import { BaaSOverviewPage } from "../pages/admin/baas-overview-page";
-import { BaaSSchedulerPage } from "../pages/admin/baas-scheduler-page";
-import { BaaSStoragePage } from "../pages/admin/baas-storage-page";
-import { DataAnalyticsPage } from "../pages/admin/data-analytics-page";
-import { DataCollectionPage } from "../pages/admin/data-collection-page";
-import { DataExportPage } from "../pages/admin/data-export-page";
-import { DataQueryPage } from "../pages/admin/data-query-page";
-import { DataTimeseriesPage } from "../pages/admin/data-timeseries-page";
-import { DataVisualizationPage } from "../pages/admin/data-visualization-page";
-import { DeveloperDocsPage } from "../pages/admin/developer-docs-page";
-import { DeveloperSdkPage } from "../pages/admin/developer-sdk-page";
-import { DeviceGatewayPage } from "../pages/admin/device-gateway-page";
-import { DeviceListPage } from "../pages/admin/device-list-page";
-import { DeviceModelsPage } from "../pages/admin/device-models-page";
-import { DeviceMonitorPage } from "../pages/admin/device-monitor-page";
-import { DeviceAccessPage } from "../pages/admin/device-access-page";
-import { ExampleLibraryPage } from "../pages/admin/example-library-page";
-import { RoleManagementPage } from "../pages/admin/role-management-page";
-import { SystemDeploymentPage } from "../pages/admin/system-deployment-page";
-import { TenantManagementPage } from "../pages/admin/tenant-management-page";
-import { UserListPage } from "../pages/admin/user-list-page";
-import { ComponentLibraryPage } from "../pages/ide/component-library-page";
-import { CodeEditorPage } from "../pages/ide/code-editor-page";
-import { LowCodeEditorPage } from "../pages/ide/low-code-editor-page";
-import { PreviewPage } from "../pages/ide/preview-page";
-import { PublishPage } from "../pages/ide/publish-page";
-import { ProjectWizardPage } from "../pages/ide/project-wizard-page";
-import { SmartHomeComponentsPage } from "../pages/ide/smart-home-components-page";
-import { TemplateDetailPage } from "../pages/ide/template-detail-page";
-import { TemplateImportPage } from "../pages/ide/template-import-page";
-import { TemplateLibraryPage } from "../pages/ide/template-library-page";
-import { TemplateScaffoldPage } from "../pages/ide/template-scaffold-page";
-import { LoginPage } from "../pages/login-page";
-import { ScreenDashboardListPage } from "../pages/screen/screen-dashboard-list-page";
-import { ContractPlaceholderPage } from "../pages/shared/contract-placeholder-page";
 import { RequireAuth } from "./require-auth";
+import { RouteErrorPage } from "./route-error-page";
+
+function lazyNamedPage(
+  loader: () => Promise<Record<string, unknown>>,
+  exportName: string,
+) {
+  return lazy(async () => {
+    const pageModule = await loader();
+    return { default: pageModule[exportName] as ComponentType };
+  });
+}
+
+function withRouteErrorBoundary(route: RouteObject): RouteObject {
+  const children = "children" in route && route.children
+    ? route.children.map(withRouteErrorBoundary)
+    : undefined;
+
+  return {
+    ...route,
+    errorElement: route.errorElement ?? <RouteErrorPage />,
+    ...(children ? { children } : {}),
+  } as RouteObject;
+}
+
+const AdminHomePage = lazyNamedPage(() => import("../pages/admin/admin-home-page"), "AdminHomePage");
+const AppProjectsPage = lazyNamedPage(() => import("../pages/admin/app-projects-page"), "AppProjectsPage");
+const AppDomainPage = lazyNamedPage(() => import("../pages/admin/app-domain-page"), "AppDomainPage");
+const AppPackagesPage = lazyNamedPage(() => import("../pages/admin/app-packages-page"), "AppPackagesPage");
+const AppPublishPage = lazyNamedPage(() => import("../pages/admin/app-publish-page"), "AppPublishPage");
+const AppSharePage = lazyNamedPage(() => import("../pages/admin/app-share-page"), "AppSharePage");
+const AppVersionsPage = lazyNamedPage(() => import("../pages/admin/app-versions-page"), "AppVersionsPage");
+const ApiDocsPage = lazyNamedPage(() => import("../pages/admin/api-docs-page"), "ApiDocsPage");
+const ApiDebuggerPage = lazyNamedPage(() => import("../pages/admin/api-debugger-page"), "ApiDebuggerPage");
+const ApiMQTTPage = lazyNamedPage(() => import("../pages/admin/api-mqtt-page"), "ApiMQTTPage");
+const ApiOverviewPage = lazyNamedPage(() => import("../pages/admin/api-overview-page"), "ApiOverviewPage");
+const ApiRestPage = lazyNamedPage(() => import("../pages/admin/api-rest-page"), "ApiRestPage");
+const ApiWebSocketPage = lazyNamedPage(() => import("../pages/admin/api-websocket-page"), "ApiWebSocketPage");
+const AuditLogPage = lazyNamedPage(() => import("../pages/admin/audit-log-page"), "AuditLogPage");
+const BaaSDatabasePage = lazyNamedPage(() => import("../pages/admin/baas-database-page"), "BaaSDatabasePage");
+const BaaSDeployPage = lazyNamedPage(() => import("../pages/admin/baas-deploy-page"), "BaaSDeployPage");
+const BaaSFunctionsPage = lazyNamedPage(() => import("../pages/admin/baas-functions-page"), "BaaSFunctionsPage");
+const BaaSOverviewPage = lazyNamedPage(() => import("../pages/admin/baas-overview-page"), "BaaSOverviewPage");
+const BaaSSchedulerPage = lazyNamedPage(() => import("../pages/admin/baas-scheduler-page"), "BaaSSchedulerPage");
+const BaaSStoragePage = lazyNamedPage(() => import("../pages/admin/baas-storage-page"), "BaaSStoragePage");
+const DataAnalyticsPage = lazyNamedPage(() => import("../pages/admin/data-analytics-page"), "DataAnalyticsPage");
+const DataCollectionPage = lazyNamedPage(() => import("../pages/admin/data-collection-page"), "DataCollectionPage");
+const DataExportPage = lazyNamedPage(() => import("../pages/admin/data-export-page"), "DataExportPage");
+const DataQueryPage = lazyNamedPage(() => import("../pages/admin/data-query-page"), "DataQueryPage");
+const DataTimeseriesPage = lazyNamedPage(() => import("../pages/admin/data-timeseries-page"), "DataTimeseriesPage");
+const DataVisualizationPage = lazyNamedPage(() => import("../pages/admin/data-visualization-page"), "DataVisualizationPage");
+const DeveloperDocsPage = lazyNamedPage(() => import("../pages/admin/developer-docs-page"), "DeveloperDocsPage");
+const DeveloperSdkPage = lazyNamedPage(() => import("../pages/admin/developer-sdk-page"), "DeveloperSdkPage");
+const DeviceGatewayPage = lazyNamedPage(() => import("../pages/admin/device-gateway-page"), "DeviceGatewayPage");
+const DeviceListPage = lazyNamedPage(() => import("../pages/admin/device-list-page"), "DeviceListPage");
+const DeviceModelsPage = lazyNamedPage(() => import("../pages/admin/device-models-page"), "DeviceModelsPage");
+const DeviceMonitorPage = lazyNamedPage(() => import("../pages/admin/device-monitor-page"), "DeviceMonitorPage");
+const SceneManagementPage = lazyNamedPage(() => import("../pages/admin/scene-management-page"), "SceneManagementPage");
+const DeviceAccessPage = lazyNamedPage(() => import("../pages/admin/device-access-page"), "DeviceAccessPage");
+const ExampleLibraryPage = lazyNamedPage(() => import("../pages/admin/example-library-page"), "ExampleLibraryPage");
+const RoleManagementPage = lazyNamedPage(() => import("../pages/admin/role-management-page"), "RoleManagementPage");
+const SystemDeploymentPage = lazyNamedPage(() => import("../pages/admin/system-deployment-page"), "SystemDeploymentPage");
+const TenantManagementPage = lazyNamedPage(() => import("../pages/admin/tenant-management-page"), "TenantManagementPage");
+const UserListPage = lazyNamedPage(() => import("../pages/admin/user-list-page"), "UserListPage");
+const ComponentLibraryPage = lazyNamedPage(() => import("../pages/ide/component-library-page"), "ComponentLibraryPage");
+const CodeEditorPage = lazyNamedPage(() => import("../pages/ide/code-editor-page"), "CodeEditorPage");
+const LowCodeEditorPage = lazyNamedPage(() => import("../pages/ide/low-code-editor-page"), "LowCodeEditorPage");
+const PreviewPage = lazyNamedPage(() => import("../pages/ide/preview-page"), "PreviewPage");
+const PublishPage = lazyNamedPage(() => import("../pages/ide/publish-page"), "PublishPage");
+const ProjectWizardPage = lazyNamedPage(() => import("../pages/ide/project-wizard-page"), "ProjectWizardPage");
+const SmartHomeComponentsPage = lazyNamedPage(() => import("../pages/ide/smart-home-components-page"), "SmartHomeComponentsPage");
+const AmisLaunchPage = lazyNamedPage(() => import("../pages/ide/amis-launch-page"), "AmisLaunchPage");
+const TemplateDetailPage = lazyNamedPage(() => import("../pages/ide/template-detail-page"), "TemplateDetailPage");
+const TemplateImportPage = lazyNamedPage(() => import("../pages/ide/template-import-page"), "TemplateImportPage");
+const TemplateLibraryPage = lazyNamedPage(() => import("../pages/ide/template-library-page"), "TemplateLibraryPage");
+const TemplateScaffoldPage = lazyNamedPage(() => import("../pages/ide/template-scaffold-page"), "TemplateScaffoldPage");
+const LoginPage = lazyNamedPage(() => import("../pages/login-page"), "LoginPage");
+const ScreenDashboardListPage = lazyNamedPage(() => import("../pages/screen/screen-dashboard-list-page"), "ScreenDashboardListPage");
+const ContractPlaceholderPage = lazyNamedPage(() => import("../pages/shared/contract-placeholder-page"), "ContractPlaceholderPage");
 
 const implementedRouteMap = new Map([
   ["/admin/dashboard", <AdminHomePage />],
@@ -84,6 +113,7 @@ const implementedRouteMap = new Map([
   ["/admin/devices/gateway", <DeviceGatewayPage />],
   ["/admin/devices/models", <DeviceModelsPage />],
   ["/admin/devices/monitor", <DeviceMonitorPage />],
+  ["/admin/devices/scenes", <SceneManagementPage />],
   ["/admin/system/device-access", <DeviceAccessPage />],
   ["/admin/system/deployment", <SystemDeploymentPage />],
   ["/admin/system/roles", <RoleManagementPage />],
@@ -125,12 +155,19 @@ const router = createBrowserRouter([
   {
     path: "/login",
     element: <LoginPage />,
+    errorElement: <RouteErrorPage />,
   },
   {
     element: <RequireAuth />,
+    errorElement: <RouteErrorPage />,
     children: [
       {
+        path: "/ide/amis-launch",
+        element: <AmisLaunchPage />,
+      },
+      {
         element: <ConsoleLayout />,
+        errorElement: <RouteErrorPage />,
         children: [
           {
             path: "/",
@@ -257,6 +294,10 @@ const router = createBrowserRouter([
             element: <DeviceMonitorPage />,
           },
           {
+            path: "/admin/devices/scenes",
+            element: <SceneManagementPage />,
+          },
+          {
             path: "/admin/api-debug",
             element: <Navigate to="/admin/api/debugger" replace />,
           },
@@ -381,8 +422,12 @@ const router = createBrowserRouter([
     path: "*",
     element: <Navigate to="/" replace />,
   },
-]);
+].map(withRouteErrorBoundary));
 
 export function AppRouter() {
-  return <RouterProvider router={router} />;
+  return (
+    <Suspense fallback={<Spin fullscreen size="large" tip="页面加载中" />}>
+      <RouterProvider router={router} future={{ v7_startTransition: true }} />
+    </Suspense>
+  );
 }

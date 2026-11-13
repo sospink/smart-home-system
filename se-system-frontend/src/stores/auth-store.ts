@@ -8,6 +8,7 @@ interface AuthState {
   refreshToken: string | null
   user: AuthUser | null
   setSession: (payload: TokenPair & { user: AuthUser }) => void
+  updateTokens: (tokens: TokenPair) => void
   updateUser: (user: AuthUser) => void
   clearSession: () => void
 }
@@ -23,6 +24,11 @@ export const useAuthStore = create<AuthState>()(
           accessToken: access_token,
           refreshToken: refresh_token,
           user,
+        }),
+      updateTokens: ({ access_token, refresh_token }) =>
+        set({
+          accessToken: access_token,
+          refreshToken: refresh_token,
         }),
       updateUser: (user) =>
         set((state) => ({

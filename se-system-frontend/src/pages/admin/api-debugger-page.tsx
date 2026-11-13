@@ -9,13 +9,19 @@ import {
 } from '@ant-design/icons'
 import { ProCard, StatisticCard } from '@ant-design/pro-components'
 import { useQuery } from '@tanstack/react-query'
-import { App, Button, Empty, Input, List, Select, Space, Tabs, Tag, Typography } from 'antd'
+import { Alert, App, Button, Empty, Input, List, Select, Space, Tabs, Tag, Tooltip, Typography } from 'antd'
 import type { Dispatch, SetStateAction } from 'react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { useLocation } from 'react-router-dom'
 
 import { CodePreview } from '../../components/common/code-preview'
 import { HorizontalText } from '../../components/common/horizontal-text'
+import { copyTextToClipboard } from '../../lib/clipboard'
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from '../../lib/platform-connectivity'
+import { getRequestErrorDescription } from '../../lib/request'
 import { executeAPIDebugger, getAPIRESTCatalog } from '../../services/api-platform'
 import type {
   APIDebuggerExecuteResult,
@@ -32,6 +38,14 @@ interface DebuggerHistoryItem {
   name: string
   statusCode: number
   createdAt: string
+}
+
+interface DebuggerRouteState {
+  entryId?: string
+  pathParams?: Record<string, string | number>
+  queryParams?: Record<string, string | number>
+  headers?: Record<string, string | number>
+  bodyText?: string
 }
 
 function safeParseArray(value: string | null) {
@@ -87,8 +101,30 @@ function formatJson(value: unknown) {
   return JSON.stringify(value, null, 2)
 }
 
+function getDebuggerResultError(result: APIDebuggerExecuteResult) {
+  if (result.success) {
+    return ''
+  }
+
+  if (result.response_body && typeof result.response_body === 'object') {
+    const body = result.response_body as { message?: unknown; error?: unknown }
+    const message = body.message ?? body.error
+    if (typeof message === 'string' && message.trim()) {
+      return message
+    }
+  }
+
+  return `接口返回状态码 ${result.status_code}`
+}
+
 function compactRecord(record: Record<string, string>) {
   return Object.fromEntries(Object.entries(record).filter(([, value]) => String(value ?? '').trim() !== ''))
+}
+
+function normalizeRouteParams(params?: Record<string, string | number>) {
+  return Object.fromEntries(
+    Object.entries(params ?? {}).map(([key, value]) => [key, String(value ?? '')]),
+  )
 }
 
 function tryParseBodyText(bodyText: string) {
@@ -104,18 +140,162 @@ function tryParseBodyText(bodyText: string) {
   }
 }
 
+function getRoutePresetCollectionId(routePreset?: DebuggerRouteState | null) {
+  const queryCollectionId = routePreset?.queryParams?.collectionId
+  if (queryCollectionId !== undefined && String(queryCollectionId).trim() !== '') {
+    return String(queryCollectionId)
+  }
+
+  if (!routePreset?.bodyText) {
+    return ''
+  }
+
+  try {
+    const bodyObject = JSON.parse(routePreset.bodyText) as { collection_id?: string | number }
+    return bodyObject.collection_id !== undefined ? String(bodyObject.collection_id) : ''
+  } catch {
+    return ''
+  }
+}
+
+function getRoutePresetRecordId(routePreset?: DebuggerRouteState | null) {
+  const recordId = routePreset?.pathParams?.id
+  return recordId !== undefined && String(recordId).trim() !== '' ? String(recordId) : ''
+}
+
+function buildBodyTextWithCollectionId(bodyText: string, collectionId: string) {
+  if (!collectionId) {
+    return bodyText
+  }
+
+  try {
+    const bodyObject = JSON.parse(bodyText || '{}') as Record<string, unknown>
+    bodyObject.collection_id = Number.isNaN(Number(collectionId)) ? collectionId : Number(collectionId)
+    return JSON.stringify(bodyObject, null, 2)
+  } catch {
+    return bodyText
+  }
+}
+
+function getMethodTagColor(method?: string) {
+  switch (method) {
+    case 'GET':
+      return 'blue'
+    case 'POST':
+      return 'green'
+    case 'PUT':
+      return 'orange'
+    case 'PATCH':
+      return 'purple'
+    case 'DELETE':
+      return 'red'
+    default:
+      return 'default'
+  }
+}
+
+function isWriteOperation(entry?: APIEndpointItem | null) {
+  return Boolean(entry && entry.method !== 'GET')
+}
+
+function getOperationWarning(entry?: APIEndpointItem | null) {
+  if (!entry || !isWriteOperation(entry)) {
+    return null
+  }
+
+  if (entry.id === 'devices-control') {
+    return {
+      title: '该请求会立即执行设备控制',
+      description: '请核对设备 ID 和控制指令。目标为真实接入设备时，操作会直接作用于现场硬件。',
+    }
+  }
+  if (entry.id === 'scenes-execute') {
+    return {
+      title: '该请求会立即执行智慧家居场景',
+      description: '请先核对场景 ID 及其全部动作，执行后可能控制一台或多台真实硬件并写入执行记录。',
+    }
+  }
+  if (entry.method === 'DELETE') {
+    return {
+      title: '该请求会删除真实业务数据',
+      description: '请确认目标 ID 与当前工作空间，删除操作不可恢复。',
+    }
+  }
+
+  return {
+    title: '该请求会写入真实业务数据',
+    description: '执行后将修改当前工作空间数据，请核对目标对象和请求参数。',
+  }
+}
+
+function validateRequiredParameters(
+  entry: APIEndpointItem,
+  pathParams: Record<string, string>,
+  queryParams: Record<string, string>,
+  headers: Record<string, string>,
+  bodyText: string,
+) {
+  const parameterGroups = [
+    { fields: entry.request_schema.path_params ?? [], values: pathParams },
+    { fields: entry.request_schema.query_params ?? [], values: queryParams },
+    { fields: entry.request_schema.headers ?? [], values: headers },
+  ]
+  for (const group of parameterGroups) {
+    const missingField = group.fields.find((field) => field.required && !String(group.values[field.name] ?? '').trim())
+    if (missingField) {
+      return `请填写必填参数“${missingField.label}”`
+    }
+  }
+
+  if (entry.request_schema.body_mode !== 'json') {
+    return ''
+  }
+
+  let bodyObject: Record<string, unknown>
+  try {
+    const parsedBody = JSON.parse(bodyText || '{}') as unknown
+    if (!parsedBody || Array.isArray(parsedBody) || typeof parsedBody !== 'object') {
+      return '请求体必须是 JSON 对象'
+    }
+    bodyObject = parsedBody as Record<string, unknown>
+  } catch {
+    return '请求体 JSON 格式不正确'
+  }
+
+  const missingBodyField = (entry.request_schema.body_fields ?? []).find((field) => {
+    if (!field.required) {
+      return false
+    }
+    const value = bodyObject[field.name]
+    return value === undefined || value === null || (typeof value === 'string' && !value.trim())
+  })
+  return missingBodyField ? `请填写请求体必填字段“${missingBodyField.label}”` : ''
+}
+
 // 合同第▲21条：API 在线调试工具必须支持目录选接口、参数编辑、执行请求与查看真实响应。
 export function ApiDebuggerPage() {
-  const { message } = App.useApp()
+  const { message, modal } = App.useApp()
   const location = useLocation()
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  )
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable
+  const routePreset = location.state as DebuggerRouteState | null
+  const appliedRoutePresetRef = useRef('')
+  const appliedRouteFieldsRef = useRef('')
   const catalogQuery = useQuery({
     queryKey: ['api-platform', 'rest'],
     queryFn: getAPIRESTCatalog,
+    enabled: platformReachable,
   })
-  const catalog = catalogQuery.data
+  const catalogUnavailable = !platformReachable || catalogQuery.isError
+  const catalog = catalogUnavailable ? undefined : catalogQuery.data
 
   const [keyword, setKeyword] = useState('')
   const [group, setGroup] = useState<string>()
+  const [businessCategory, setBusinessCategory] = useState<string>()
   const [selectedEntryId, setSelectedEntryId] = useState('')
   const [pathParams, setPathParams] = useState<Record<string, string>>({})
   const [queryParams, setQueryParams] = useState<Record<string, string>>({})
@@ -123,6 +303,8 @@ export function ApiDebuggerPage() {
   const [bodyText, setBodyText] = useState('')
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [result, setResult] = useState<APIDebuggerExecuteResult | null>(null)
+  const [executionError, setExecutionError] = useState('')
+  const [lastRequestSnapshot, setLastRequestSnapshot] = useState('')
   const [favorites, setFavorites] = useState<string[]>(() => safeParseArray(localStorage.getItem(DEBUGGER_FAVORITES_KEY)))
   const [recentEntries, setRecentEntries] = useState<string[]>(() => safeParseArray(localStorage.getItem(DEBUGGER_RECENT_KEY)))
   const [history, setHistory] = useState<DebuggerHistoryItem[]>(() => safeParseHistory(localStorage.getItem(DEBUGGER_HISTORY_KEY)))
@@ -131,45 +313,106 @@ export function ApiDebuggerPage() {
     const normalizedKeyword = keyword.trim().toLowerCase()
     return (catalog?.items ?? []).filter((item) => {
       const matchesGroup = !group || item.group === group
+      const matchesBusinessCategory = !businessCategory || item.business_category === businessCategory
       const matchesKeyword =
         !normalizedKeyword ||
-        [item.name, item.path, item.description, item.group, item.tags.join(' ')].join(' ').toLowerCase().includes(normalizedKeyword)
+        [item.name, item.path, item.description, item.group, item.business_category, item.tags.join(' ')]
+          .join(' ')
+          .toLowerCase()
+          .includes(normalizedKeyword)
 
-      return matchesGroup && matchesKeyword
+      return matchesGroup && matchesBusinessCategory && matchesKeyword
     })
-  }, [catalog?.items, group, keyword])
+  }, [businessCategory, catalog?.items, group, keyword])
 
   const selectedEntry = useMemo(() => {
     return filteredItems.find((item) => item.id === selectedEntryId) ?? catalog?.items?.find((item) => item.id === selectedEntryId) ?? null
   }, [catalog?.items, filteredItems, selectedEntryId])
+  const isBaaSRoutePreset = Boolean(routePreset?.entryId?.startsWith('baas-records-'))
+  const routePresetKey = `${location.key}:${routePreset?.entryId ?? ''}`
+  const routePresetCollectionId = getRoutePresetCollectionId(routePreset)
+  const routePresetRecordId = getRoutePresetRecordId(routePreset)
 
   useEffect(() => {
     if (!catalog?.items.length) {
       return
     }
 
-    const presetEntryId = (location.state as { entryId?: string } | null)?.entryId
-    if (presetEntryId && catalog.items.some((item) => item.id === presetEntryId)) {
+    const presetEntryId = routePreset?.entryId
+    const shouldApplyRoutePreset = Boolean(presetEntryId && appliedRoutePresetRef.current !== routePresetKey)
+    if (shouldApplyRoutePreset && presetEntryId && catalog.items.some((item) => item.id === presetEntryId)) {
+      setKeyword('')
+      const presetEntry = catalog.items.find((item) => item.id === presetEntryId)
+      setGroup(presetEntry?.group)
+      setBusinessCategory(presetEntry?.business_category || undefined)
       setSelectedEntryId(presetEntryId)
+      appliedRoutePresetRef.current = routePresetKey
       return
     }
 
-    if (!selectedEntryId) {
-      setSelectedEntryId(catalog.items[0].id)
+    if (shouldApplyRoutePreset && isBaaSRoutePreset) {
+      setKeyword('云端数据库')
+      setGroup(catalog.groups.includes('BaaS服务层') ? 'BaaS服务层' : undefined)
+      setBusinessCategory(catalog.business_categories.includes('数据查询') ? '数据查询' : undefined)
+      appliedRoutePresetRef.current = routePresetKey
     }
-  }, [catalog?.items, location.state, selectedEntryId])
+
+    if (!selectedEntryId) {
+      setSelectedEntryId(catalog.items.find((item) => item.can_execute)?.id ?? catalog.items[0].id)
+    }
+  }, [catalog?.business_categories, catalog?.groups, catalog?.items, isBaaSRoutePreset, routePreset?.entryId, routePresetKey, selectedEntryId])
 
   useEffect(() => {
     if (!selectedEntry) {
       return
     }
 
-    setPathParams(buildInitialFieldMap(selectedEntry.request_schema.path_params ?? []))
-    setQueryParams(buildInitialFieldMap(selectedEntry.request_schema.query_params ?? []))
-    setHeaders(buildInitialFieldMap(selectedEntry.request_schema.headers ?? []))
-    setBodyText(buildInitialBodyText(selectedEntry))
+    const useRoutePreset = routePreset?.entryId === selectedEntry.id && appliedRouteFieldsRef.current !== routePresetKey
+    const nextPathParams = {
+      ...buildInitialFieldMap(selectedEntry.request_schema.path_params ?? []),
+      ...(useRoutePreset ? normalizeRouteParams(routePreset?.pathParams) : {}),
+    }
+    const nextQueryParams = {
+      ...buildInitialFieldMap(selectedEntry.request_schema.query_params ?? []),
+      ...(useRoutePreset ? normalizeRouteParams(routePreset?.queryParams) : {}),
+    }
+    const nextHeaders = {
+      ...buildInitialFieldMap(selectedEntry.request_schema.headers ?? []),
+      ...(useRoutePreset ? normalizeRouteParams(routePreset?.headers) : {}),
+    }
+    let nextBodyText = useRoutePreset && routePreset?.bodyText !== undefined ? routePreset.bodyText : buildInitialBodyText(selectedEntry)
+
+    if (selectedEntry.id.startsWith('baas-records-') && routePresetCollectionId) {
+      if ('collectionId' in nextQueryParams) {
+        nextQueryParams.collectionId = routePresetCollectionId
+      }
+      if ('id' in nextPathParams && routePresetRecordId) {
+        nextPathParams.id = routePresetRecordId
+      }
+      if (selectedEntry.request_schema.body_mode === 'json') {
+        nextBodyText = buildBodyTextWithCollectionId(nextBodyText, routePresetCollectionId)
+      }
+    }
+
+    setPathParams(nextPathParams)
+    setQueryParams(nextQueryParams)
+    setHeaders(nextHeaders)
+    setBodyText(nextBodyText)
     setResult(null)
-  }, [selectedEntry?.id])
+    setExecutionError('')
+    setLastRequestSnapshot('')
+    if (useRoutePreset) {
+      appliedRouteFieldsRef.current = routePresetKey
+    }
+  }, [routePreset?.bodyText, routePreset?.entryId, routePreset?.headers, routePreset?.pathParams, routePreset?.queryParams, routePresetCollectionId, routePresetKey, routePresetRecordId, selectedEntry])
+
+  useEffect(() => {
+    if (catalogUnavailable) {
+      setResult(null)
+      setExecutionError('')
+      setLastRequestSnapshot('')
+    }
+  }, [catalogUnavailable])
 
   const favoriteCount = favorites.length
   const historyCount = history.length
@@ -193,6 +436,7 @@ export function ApiDebuggerPage() {
   const queryParamFields = selectedEntry?.request_schema.query_params ?? []
   const headerFields = selectedEntry?.request_schema.headers ?? []
   const bodyFields = selectedEntry?.request_schema.body_fields ?? []
+  const operationWarning = getOperationWarning(selectedEntry)
 
   const updateFieldValue = (
     setter: Dispatch<SetStateAction<Record<string, string>>>,
@@ -255,16 +499,24 @@ export function ApiDebuggerPage() {
     setHeaders(buildInitialFieldMap(selectedEntry.request_schema.headers ?? []))
     setBodyText(buildInitialBodyText(selectedEntry))
     setResult(null)
+    setExecutionError('')
+    setLastRequestSnapshot('')
     message.success('已恢复接口示例')
   }
 
-  const handleExecute = async () => {
+  const executeRequest = async (confirmDangerousAction = false) => {
     if (!selectedEntry) {
-      message.warning('请先选择需要调试的接口')
+      return
+    }
+    if (catalogUnavailable) {
+      message.warning('平台服务暂不可达，当前无法执行 API 调试')
       return
     }
 
     setIsSubmitting(true)
+    setResult(null)
+    setExecutionError('')
+    setLastRequestSnapshot(requestPreview)
     try {
       const response = await executeAPIDebugger({
         entry_id: selectedEntry.id,
@@ -273,8 +525,10 @@ export function ApiDebuggerPage() {
         query_params: queryParams,
         headers,
         body_text: bodyText,
+        confirm_dangerous_action: confirmDangerousAction,
       })
       setResult(response)
+      setExecutionError(getDebuggerResultError(response))
       syncRecentEntries(selectedEntry.id)
       syncHistory(selectedEntry, response.status_code)
       if (response.success) {
@@ -283,10 +537,48 @@ export function ApiDebuggerPage() {
         message.warning('接口已返回业务错误结果，可继续查看详情')
       }
     } catch (error) {
-      message.error(error instanceof Error ? error.message : '接口调试执行失败')
+      const errorDescription = getRequestErrorDescription(error, '接口调试执行失败')
+      setExecutionError(errorDescription)
+      message.error(errorDescription)
     } finally {
       setIsSubmitting(false)
     }
+  }
+
+  const handleExecute = () => {
+    if (!selectedEntry) {
+      message.warning('请先选择需要调试的接口')
+      return
+    }
+    if (catalogUnavailable) {
+      message.warning('平台服务暂不可达，当前无法执行 API 调试')
+      return
+    }
+
+    const validationMessage = validateRequiredParameters(selectedEntry, pathParams, queryParams, headers, bodyText)
+    if (validationMessage) {
+      message.warning(validationMessage)
+      return
+    }
+
+    if (!operationWarning) {
+      void executeRequest()
+      return
+    }
+
+    modal.confirm({
+      title: operationWarning.title,
+      content: (
+        <Space direction="vertical" size={8}>
+          <Typography.Text>{operationWarning.description}</Typography.Text>
+          <Typography.Text code>{selectedEntry.method} {selectedEntry.path}</Typography.Text>
+        </Space>
+      ),
+      okText: selectedEntry.method === 'DELETE' ? '确认删除' : '确认执行',
+      cancelText: '取消',
+      okButtonProps: { danger: selectedEntry.method === 'DELETE' || selectedEntry.id === 'devices-control' || selectedEntry.id === 'scenes-execute' },
+      onOk: () => executeRequest(true),
+    })
   }
 
   const renderFieldEditor = (
@@ -338,9 +630,19 @@ export function ApiDebuggerPage() {
   }
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
+    <Space className="api-platform-page" direction="vertical" size={16} style={{ width: '100%' }}>
+      {catalogQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="API 调试目录加载失败"
+          description={getRequestErrorDescription(catalogQuery.error, '当前无法读取可调试接口注册目录。')}
+          action={<Button onClick={() => void catalogQuery.refetch()}>重新加载</Button>}
+        />
+      ) : null}
+
       <div className="table-summary">
-        <StatisticCard statistic={{ title: 'REST接口数量', value: catalog?.items.length ?? 0, suffix: '个' }} />
+        <StatisticCard statistic={{ title: 'REST接口数量', value: catalog?.items.length ?? '-', suffix: '个' }} />
         <StatisticCard statistic={{ title: '当前分组', value: selectedEntry?.group ?? '-', description: '统一来自注册中心目录' }} />
         <StatisticCard statistic={{ title: '收藏接口', value: favoriteCount, suffix: '个' }} />
         <StatisticCard statistic={{ title: '调试历史', value: historyCount, suffix: '条' }} />
@@ -348,7 +650,7 @@ export function ApiDebuggerPage() {
 
       <ProCard split="vertical" gutter={16}>
         <ProCard
-          colSpan="26%"
+          colSpan="32%"
           title="接口目录"
 
           bodyStyle={{ paddingBlockEnd: 12 }}
@@ -366,48 +668,72 @@ export function ApiDebuggerPage() {
               options={(catalog?.groups ?? []).map((item) => ({ label: item, value: item }))}
               onChange={(value) => setGroup(value)}
             />
+            <Select
+              allowClear
+              value={businessCategory}
+              placeholder="按业务分类筛选"
+              options={(catalog?.business_categories ?? []).map((item) => ({ label: item, value: item }))}
+              onChange={(value) => setBusinessCategory(value)}
+            />
             <List
               rowKey="id"
-              locale={{ emptyText: catalogQuery.isLoading ? '接口目录加载中' : '暂无可调试接口' }}
+              locale={{ emptyText: catalogUnavailable ? '平台服务暂不可达，正在等待自动恢复' : catalogQuery.isLoading ? '接口目录加载中' : '暂无可调试接口' }}
               dataSource={filteredItems}
               renderItem={(item) => {
                 const isFavorite = favorites.includes(item.id)
                 const isRecent = recentEntries.includes(item.id)
                 return (
                   <List.Item
-                    className={`debugger-preset ${item.id === selectedEntryId ? 'debugger-preset--active' : ''}`}
+                    className={`debugger-preset debugger-preset--compact ${item.id === selectedEntryId ? 'debugger-preset--active' : ''}`}
                     onClick={() => setSelectedEntryId(item.id)}
                   >
                     <div className="debugger-preset__body">
                       <div className="debugger-preset__main">
-                        <Space direction="vertical" size={10} style={{ width: '100%' }}>
-                          <Space size={8} wrap className="debugger-preset__title-row">
-                            <Typography.Text strong>{item.name}</Typography.Text>
-                            {isFavorite ? <HeartFilled style={{ color: '#eb2f96' }} /> : null}
-                            {isRecent ? <ClockCircleOutlined style={{ color: '#1677ff' }} /> : null}
+                        <div className="debugger-preset__compact-row">
+                          <Tag color={getMethodTagColor(item.method)} bordered={false} className="debugger-method-tag">
+                            {item.method}
+                          </Tag>
+                          <Typography.Text strong className="debugger-preset__compact-title" ellipsis={{ tooltip: item.name }}>
+                            {item.name}
+                          </Typography.Text>
+                          <Typography.Text className="debugger-preset__compact-path" ellipsis={{ tooltip: item.path }}>
+                            {item.path}
+                          </Typography.Text>
+                          <Space size={2} className="debugger-preset__compact-icons">
+                            {!item.can_execute ? (
+                              <Tooltip title={`当前角色缺少执行权限：${item.required_permissions.join(' / ')}`}>
+                                <Tag bordered={false}>无执行权限</Tag>
+                              </Tooltip>
+                            ) : null}
+                            {isFavorite ? (
+                              <Tooltip title="已收藏">
+                                <HeartFilled style={{ color: '#eb2f96' }} />
+                              </Tooltip>
+                            ) : null}
+                            {isRecent ? (
+                              <Tooltip title="最近调试">
+                                <ClockCircleOutlined style={{ color: '#1677ff' }} />
+                              </Tooltip>
+                            ) : null}
+                            <Tooltip title="复制接口路径">
+                              <Button
+                                type="text"
+                                size="small"
+                                icon={<CopyOutlined />}
+                                onClick={(event) => {
+                                  event.stopPropagation()
+                                  void copyTextToClipboard(item.path).then((copied) => {
+                                    if (copied) {
+                                      message.success('接口路径已复制')
+                                    } else {
+                                      message.error('接口路径复制失败，请手动选择内容')
+                                    }
+                                  })
+                                }}
+                              />
+                            </Tooltip>
                           </Space>
-                          <div className="debugger-preset__path-row">
-                            <Typography.Text code className="debugger-preset__path-text">
-                              {item.path}
-                            </Typography.Text>
-                            <Button
-                              type="text"
-                              size="small"
-                              icon={<CopyOutlined />}
-                              onClick={(event) => {
-                                event.stopPropagation()
-                                navigator.clipboard.writeText(item.path)
-                                message.success('接口路径已复制')
-                              }}
-                            />
-                          </div>
-                          <Space size={[6, 6]} wrap className="debugger-preset__meta-row">
-                            <Tag color={item.method === 'GET' ? 'blue' : item.method === 'POST' ? 'green' : 'purple'}>
-                              {item.method}
-                            </Tag>
-                            {item.workspace_required ? <Tag color="gold">需工作空间</Tag> : null}
-                          </Space>
-                        </Space>
+                        </div>
                       </div>
                     </div>
                   </List.Item>
@@ -418,12 +744,16 @@ export function ApiDebuggerPage() {
         </ProCard>
 
         <ProCard
-          colSpan="74%"
+          colSpan="68%"
           title="请求配置区"
           extra={
             <Space size={8} wrap>
-              <Tag color={selectedEntry?.status === 'available' ? 'success' : 'default'}>
-                {selectedEntry?.status === 'available' ? '当前可调试' : '预留扩展'}
+              <Tag color={selectedEntry?.status === 'available' ? 'success' : 'default'} bordered={false}>
+                {selectedEntry?.status !== 'available'
+                  ? '预留扩展'
+                  : selectedEntry.can_execute
+                    ? '当前可调试'
+                    : '无执行权限'}
               </Tag>
               <Button
                 icon={currentEntryIsFavorite ? <HeartFilled /> : <HeartOutlined />}
@@ -440,7 +770,9 @@ export function ApiDebuggerPage() {
               <div className="debugger-config-summary">
                 <div className="debugger-config-summary__main">
                   <Space size={8} wrap>
-                    <Tag color="blue">{selectedEntry.method}</Tag>
+                    <Tag color={getMethodTagColor(selectedEntry.method)} bordered={false} className="debugger-method-tag">
+                      {selectedEntry.method}
+                    </Tag>
                     <HorizontalText value={selectedEntry.path} maxWidth={420} copyable strong />
                   </Space>
                   <Typography.Text type="secondary">
@@ -448,16 +780,37 @@ export function ApiDebuggerPage() {
                   </Typography.Text>
                 </div>
                 <Space size={[8, 8]} wrap>
-                  <Tag>{selectedEntry.group}</Tag>
-                  <Tag color={selectedEntry.workspace_required ? 'gold' : 'default'}>
+                  <Tag bordered={false}>{selectedEntry.group}</Tag>
+                  {selectedEntry.business_category ? (
+                    <Tag color="processing" bordered={false}>{selectedEntry.business_category}</Tag>
+                  ) : null}
+                  <Tag color={selectedEntry.workspace_required ? 'gold' : 'default'} bordered={false}>
                     {selectedEntry.workspace_required ? '需工作空间' : '无需工作空间'}
                   </Tag>
-                  <Tag>路径参数 {pathParamFields.length}</Tag>
-                  <Tag>查询参数 {queryParamFields.length}</Tag>
-                  <Tag>请求头 {headerFields.length}</Tag>
-                  <Tag>Body 字段 {bodyFields.length}</Tag>
+                  <Tag bordered={false}>路径参数 {pathParamFields.length}</Tag>
+                  <Tag bordered={false}>查询参数 {queryParamFields.length}</Tag>
+                  <Tag bordered={false}>请求头 {headerFields.length}</Tag>
+                  <Tag bordered={false}>Body 字段 {bodyFields.length}</Tag>
                 </Space>
               </div>
+
+              {operationWarning ? (
+                <Alert
+                  showIcon
+                  type={selectedEntry.method === 'DELETE' || selectedEntry.id === 'devices-control' || selectedEntry.id === 'scenes-execute' ? 'warning' : 'info'}
+                  message={operationWarning.title}
+                  description={operationWarning.description}
+                />
+              ) : null}
+
+              {!selectedEntry.can_execute ? (
+                <Alert
+                  showIcon
+                  type="info"
+                  message="当前账号无权执行此接口"
+                  description={`所需权限：${selectedEntry.required_permissions.join(' / ')}`}
+                />
+              ) : null}
 
               <Tabs
                 items={[
@@ -488,14 +841,14 @@ export function ApiDebuggerPage() {
                           disabled={selectedEntry.request_schema.body_mode !== 'json'}
                           onChange={(event) => setBodyText(event.target.value)}
                         />
-                        <CodePreview title="请求体示例" code={buildInitialBodyText(selectedEntry) || '// 当前接口没有默认请求体'} language="json" minHeight={160} maxHeight={280} />
+                        <CodePreview title="请求体示例" code={buildInitialBodyText(selectedEntry) || '// 当前接口没有默认请求体'} language="json" minHeight={160} maxHeight={280} theme="light" />
                       </Space>
                     ),
                   },
                   {
                     key: 'preview',
                     label: '请求预览',
-                    children: <CodePreview title="当前请求快照" code={requestPreview} language="json" minHeight={220} maxHeight={420} />,
+                    children: <CodePreview title="当前请求快照" code={requestPreview} language="json" minHeight={220} maxHeight={420} theme="light" />,
                   },
                 ]}
               />
@@ -508,10 +861,10 @@ export function ApiDebuggerPage() {
                   type="primary"
                   icon={<SendOutlined />}
                   loading={isSubmitting}
-                  onClick={() => void handleExecute()}
-                  disabled={!selectedEntry}
+                  onClick={handleExecute}
+                  disabled={catalogUnavailable || !selectedEntry?.can_execute || isSubmitting}
                 >
-                  执行调试
+                  {isWriteOperation(selectedEntry) ? '确认并执行' : '执行调试'}
                 </Button>
               </Space>
 
@@ -526,16 +879,17 @@ export function ApiDebuggerPage() {
                 <StatisticCard
                   statistic={{
                     title: '执行耗时',
-                    value: result?.duration_ms ?? 0,
-                    suffix: 'ms',
-                    description: '来自在线调试执行器返回',
+                    value: result?.duration_ms ?? '--',
+                    suffix: result ? 'ms' : undefined,
+                    description: result ? '来自在线调试执行器返回' : '尚未执行调试',
                   }}
                 />
                 <StatisticCard
                   statistic={{
                     title: '响应头数量',
-                    value: Object.keys(result?.response_headers ?? {}).length,
-                    suffix: '个',
+                    value: result ? Object.keys(result.response_headers ?? {}).length : '--',
+                    suffix: result ? '个' : undefined,
+                    description: result ? '来自本次真实响应' : '尚未执行调试',
                   }}
                 />
                 <StatisticCard
@@ -548,94 +902,164 @@ export function ApiDebuggerPage() {
                 />
               </div>
 
-              <ProCard split="vertical" gutter={16}>
-                <ProCard colSpan="62%" title="执行结果">
-                  <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                    <CodePreview
-                      title="响应报文"
-                      code={result ? formatJson(result.response_body) : selectedEntry.response_example}
-                      language="json"
-                      minHeight={220}
-                      maxHeight={420}
+              <Space direction="vertical" size={16} style={{ width: '100%' }}>
+                <div className="debugger-result-section">
+                  <Typography.Title level={5} className="debugger-result-section__title">
+                    执行结果
+                  </Typography.Title>
+                  {result || executionError ? (
+                    <Tabs
+                      className="debugger-result-tabs"
+                      items={[
+                        {
+                          key: 'response-body',
+                          label: '响应报文',
+                          children: (
+                            <CodePreview
+                              title="响应报文"
+                              code={formatJson(result?.response_body ?? { message: executionError })}
+                              language="json"
+                              minHeight={260}
+                              maxHeight={460}
+                              theme="light"
+                            />
+                          ),
+                        },
+                        {
+                          key: 'response-headers',
+                          label: '响应头',
+                          children: (
+                            <CodePreview
+                              title="响应头"
+                              code={formatJson(result?.response_headers ?? {})}
+                              language="json"
+                              minHeight={260}
+                              maxHeight={460}
+                              theme="light"
+                            />
+                          ),
+                        },
+                        {
+                          key: 'request-details',
+                          label: '请求详情',
+                          children: (
+                            <CodePreview
+                              title="请求详情"
+                              code={result ? formatJson(result.request_snapshot) : lastRequestSnapshot}
+                              language="json"
+                              minHeight={260}
+                              maxHeight={460}
+                              theme="light"
+                            />
+                          ),
+                        },
+                        {
+                          key: 'curl',
+                          label: 'cURL 命令',
+                          children: (
+                            <CodePreview
+                              title="cURL 命令"
+                              code={result?.curl_command ?? '# 本次请求未生成 cURL 命令'}
+                              language="shell"
+                              minHeight={260}
+                              maxHeight={460}
+                              theme="light"
+                            />
+                          ),
+                        },
+                        {
+                          key: 'error-diagnosis',
+                          label: '错误诊断',
+                          children: executionError ? (
+                            <Alert
+                              showIcon
+                              type="error"
+                              message="本次调试未成功"
+                              description={executionError}
+                            />
+                          ) : (
+                            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="本次调试未发现错误" />
+                          ),
+                        },
+                      ]}
                     />
-                    <CodePreview
-                      title="响应头"
-                      code={formatJson(result?.response_headers ?? {})}
-                      language="json"
-                      minHeight={160}
-                      maxHeight={320}
+                  ) : (
+                    <Empty
+                      image={Empty.PRESENTED_IMAGE_SIMPLE}
+                      description="尚未执行请求，执行调试后可查看真实响应"
                     />
-                    <CodePreview
-                      title="cURL 命令"
-                      code={result?.curl_command ?? '// 执行调试后将生成 curl 命令'}
-                      language="shell"
-                      minHeight={140}
-                      maxHeight={280}
-                    />
-                  </Space>
-                </ProCard>
+                  )}
+                </div>
 
-                <ProCard colSpan="38%" title="收藏与历史">
-                  <Space direction="vertical" size={16} style={{ width: '100%' }}>
-                    <div>
-                      <Typography.Text strong>收藏接口</Typography.Text>
-                      {favorites.length ? (
-                        <List
-                          size="small"
-                          dataSource={favorites}
-                          renderItem={(entryId) => {
-                            const entry = catalog?.items.find((item) => item.id === entryId)
-                            return (
-                              <List.Item
-                                actions={[
-                                  <Button key="open" type="link" icon={<StarOutlined />} onClick={() => entry && setSelectedEntryId(entry.id)}>
-                                    打开
-                                  </Button>,
-                                ]}
-                              >
-                                <Space direction="vertical" size={2} style={{ width: '100%' }}>
-                                  <Typography.Text>{entry?.name ?? entryId}</Typography.Text>
-                                  <Typography.Text type="secondary">{entry?.path ?? '目录中已不存在该接口'}</Typography.Text>
-                                </Space>
-                              </List.Item>
-                            )
-                          }}
-                        />
-                      ) : (
-                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前还没有收藏接口" />
-                      )}
-                    </div>
-
-                    <div>
-                      <Typography.Text strong>调试历史</Typography.Text>
-                      {history.length ? (
-                        <List
-                          size="small"
-                          dataSource={history}
-                          renderItem={(item) => (
-                            <List.Item>
-                              <Space direction="vertical" size={2} style={{ width: '100%' }}>
-                                <Space size={8} wrap>
-                                  <Tag color={item.statusCode >= 200 && item.statusCode < 300 ? 'success' : 'error'}>
+                <ProCard title="收藏与历史" className="debugger-history-card">
+                  <Tabs
+                    items={[
+                      {
+                        key: 'favorites',
+                        label: `收藏接口（${favorites.length}）`,
+                        children: favorites.length ? (
+                          <List
+                            size="small"
+                            dataSource={favorites}
+                            renderItem={(entryId) => {
+                              const entry = catalog?.items.find((item) => item.id === entryId)
+                              return (
+                                <List.Item
+                                  actions={[
+                                    <Button key="open" type="link" icon={<StarOutlined />} onClick={() => entry && setSelectedEntryId(entry.id)}>
+                                      打开
+                                    </Button>,
+                                  ]}
+                                >
+                                  <Space size={8} style={{ width: '100%' }}>
+                                    {entry ? (
+                                      <Tag color={getMethodTagColor(entry.method)} bordered={false} className="debugger-method-tag">
+                                        {entry.method}
+                                      </Tag>
+                                    ) : null}
+                                    <Typography.Text strong>{entry?.name ?? entryId}</Typography.Text>
+                                    <Typography.Text type="secondary" ellipsis style={{ flex: 1 }}>
+                                      {entry?.path ?? '目录中已不存在该接口'}
+                                    </Typography.Text>
+                                  </Space>
+                                </List.Item>
+                              )
+                            }}
+                          />
+                        ) : (
+                          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前还没有收藏接口" />
+                        ),
+                      },
+                      {
+                        key: 'history',
+                        label: `调试历史（${history.length}）`,
+                        children: history.length ? (
+                          <List
+                            size="small"
+                            dataSource={history}
+                            renderItem={(item) => (
+                              <List.Item>
+                                <Space size={8} style={{ width: '100%' }}>
+                                  <Tag color={item.statusCode >= 200 && item.statusCode < 300 ? 'success' : 'error'} bordered={false}>
                                     {item.statusCode}
                                   </Tag>
-                                  <Typography.Text>{item.name}</Typography.Text>
+                                  <Typography.Text strong>{item.name}</Typography.Text>
+                                  <Typography.Text type="secondary">{item.createdAt}</Typography.Text>
                                 </Space>
-                                <Typography.Text type="secondary">{item.createdAt}</Typography.Text>
-                              </Space>
-                            </List.Item>
-                          )}
-                        />
-                      ) : (
-                        <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前还没有调试历史" />
-                      )}
-                    </div>
-                  </Space>
+                              </List.Item>
+                            )}
+                          />
+                        ) : (
+                          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前还没有调试历史" />
+                        ),
+                      },
+                    ]}
+                  />
                 </ProCard>
-              </ProCard>
+              </Space>
             </Space>
           ) : (
-            <Empty description={catalogQuery.isLoading ? '接口详情加载中' : '请先从左侧选择一个接口'} />
+            <Empty description={catalogUnavailable ? '平台服务暂不可达，正在等待自动恢复' : catalogQuery.isLoading ? '接口详情加载中' : '请先从左侧选择一个接口'} />
           )}
         </ProCard>
       </ProCard>

@@ -11,10 +11,14 @@ import {
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Alert, App, Button, Descriptions, Empty, List, Space, Tag } from "antd";
-import { useMemo } from "react";
+import { Alert, App, Button, Descriptions, Empty, Form, List, Space, Tag } from "antd";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import {
   getRequestErrorDescription,
   getRequestErrorMessage,
@@ -29,17 +33,29 @@ export function TemplateImportPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const currentUser = useAuthStore((state) => state.user);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
+  const [form] = Form.useForm();
   const selectedTemplateCode = searchParams.get("template") ?? "";
 
   const templateQuery = useQuery({
     queryKey: ["template-import-options"],
     queryFn: () => listTemplates({}),
+    enabled: platformReachable,
   });
 
+  const templatesUnavailable = !platformReachable || templateQuery.isError;
+  const templateData = templatesUnavailable ? undefined : templateQuery.data;
+
   const selectedTemplate = useMemo(
-    () => templateQuery.data?.items.find((item) => item.code === selectedTemplateCode) ?? templateQuery.data?.items[0],
-    [selectedTemplateCode, templateQuery.data],
+    () => templateData?.items.find((item) => item.code === selectedTemplateCode) ?? templateData?.items[0],
+    [selectedTemplateCode, templateData],
   );
+  const importUnavailable = templatesUnavailable || !templateData || templateQuery.isFetching;
 
   const importMutation = useMutation({
     mutationFn: ({
@@ -54,7 +70,31 @@ export function TemplateImportPage() {
       message.error(getRequestErrorMessage(error, "模板导入失败，请检查导入参数")),
   });
 
-  if (!templateQuery.isLoading && !templateQuery.isError && !selectedTemplate) {
+  useEffect(() => {
+    if (!selectedTemplate) {
+      return;
+    }
+
+    form.setFieldsValue({
+      template_code: selectedTemplate.code,
+      target_type: selectedTemplate.target_types[0] ?? "Web",
+      owner_name: currentUser?.display_name ?? "系统管理员",
+    });
+  }, [currentUser?.display_name, form, selectedTemplate]);
+
+  const resetImportForm = () => {
+    importMutation.reset();
+    form.setFieldsValue({
+      template_code: selectedTemplate?.code,
+      target_type: selectedTemplate?.target_types[0] ?? "Web",
+      project_name: undefined,
+      project_code: undefined,
+      owner_name: currentUser?.display_name ?? "系统管理员",
+      description: undefined,
+    });
+  };
+
+  if (!templatesUnavailable && !templateQuery.isLoading && !selectedTemplate) {
     return <Empty description="当前没有可导入的模板" />;
   }
 
@@ -82,7 +122,7 @@ export function TemplateImportPage() {
         <StatisticCard statistic={{ title: "当前模板", value: selectedTemplate?.name ?? "-" }} />
         <StatisticCard statistic={{ title: "模板分类", value: selectedTemplate?.category ?? "-" }} />
         <StatisticCard statistic={{ title: "适配端", value: selectedTemplate?.target_types.join(" / ") ?? "-" }} />
-        <StatisticCard statistic={{ title: "导入动作", value: "创建真实项目" }} />
+        <StatisticCard statistic={{ title: "导入动作", value: templatesUnavailable ? "-" : "创建真实项目" }} />
       </div>
 
       <ProCard title="模板导入说明">
@@ -92,13 +132,22 @@ export function TemplateImportPage() {
       <div className="template-detail-grid">
         <ProCard title="导入配置">
           <ProForm
-            submitter={{ searchConfig: { submitText: "一键导入模板" } }}
-            initialValues={{
-              template_code: selectedTemplate?.code,
-              target_type: selectedTemplate?.target_types[0] ?? "Web",
-              owner_name: currentUser?.display_name ?? "系统管理员",
+            form={form}
+            submitter={{
+              render: () => (
+                <Space>
+                  <Button onClick={resetImportForm}>重置</Button>
+                  <Button type="primary" htmlType="submit" loading={importMutation.isPending} disabled={importUnavailable}>
+                    一键导入模板
+                  </Button>
+                </Space>
+              ),
             }}
             onFinish={async (values) => {
+              if (importUnavailable) {
+                message.warning("平台服务暂不可达，当前无法导入模板");
+                return false;
+              }
               const templateCode = values.template_code as string;
               setSearchParams({ template: templateCode });
               await importMutation.mutateAsync({
@@ -117,12 +166,17 @@ export function TemplateImportPage() {
             <ProFormSelect
               name="template_code"
               label="模板"
-              options={(templateQuery.data?.items ?? []).map((item) => ({
+              options={(templateData?.items ?? []).map((item) => ({
                 label: item.name,
                 value: item.code,
               }))}
               fieldProps={{
-                onChange: (value) => setSearchParams({ template: String(value) }),
+                disabled: importUnavailable,
+                onChange: (value) => {
+                  const nextTemplate = templateData?.items.find((item) => item.code === value);
+                  setSearchParams({ template: String(value) });
+                  form.setFieldsValue({ target_type: nextTemplate?.target_types[0] ?? "Web" });
+                },
               }}
               rules={[{ required: true }]}
             />
@@ -142,7 +196,7 @@ export function TemplateImportPage() {
           </ProForm>
         </ProCard>
 
-        <ProCard title="模板摘要" loading={templateQuery.isLoading}>
+        <ProCard title="模板摘要" loading={templateQuery.isLoading && !templatesUnavailable}>
           {selectedTemplate ? (
             <Descriptions column={1} size="small">
               <Descriptions.Item label="模板名称">{selectedTemplate.name}</Descriptions.Item>
@@ -164,11 +218,13 @@ export function TemplateImportPage() {
                 </Space>
               </Descriptions.Item>
             </Descriptions>
-          ) : null}
+          ) : (
+            <Empty description={templatesUnavailable ? "平台服务暂不可达，正在等待自动恢复" : "请选择模板后查看摘要"} />
+          )}
         </ProCard>
       </div>
 
-      {importMutation.data ? (
+      {importMutation.data && platformReachable ? (
         <ProCard title="导入结果" extra={<Tag color="success">导入成功</Tag>}>
           <Space direction="vertical" size={12} style={{ width: "100%" }}>
             <Descriptions column={2}>
@@ -176,6 +232,8 @@ export function TemplateImportPage() {
               <Descriptions.Item label="项目编码">{importMutation.data.project.project_code}</Descriptions.Item>
               <Descriptions.Item label="模板来源">{importMutation.data.project.template_name}</Descriptions.Item>
               <Descriptions.Item label="目标类型">{importMutation.data.project.target_type}</Descriptions.Item>
+              <Descriptions.Item label="低代码页面">模板专属页面已初始化</Descriptions.Item>
+              <Descriptions.Item label="后续链路">可继续编辑、预览、版本、打包与发布</Descriptions.Item>
             </Descriptions>
             <List
               size="small"

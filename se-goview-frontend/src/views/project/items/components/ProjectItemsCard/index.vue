@@ -17,7 +17,7 @@
             object-fit="contain"
             height="180"
             preview-disabled
-            :src="`${cardData.image}?time=${new Date().getTime()}`"
+            :src="cardData.image || requireNoImage()"
             :alt="cardData.title"
             :fallback-src="requireErrorImg()"
          ></n-image>
@@ -53,7 +53,7 @@
                     :show-arrow="true"
                     @select="handleSelect"
                   >
-                    <n-button size="small">
+                    <n-button size="small" aria-label="更多操作">
                       <template #icon>
                         <component :is="item.icon"></component>
                       </template>
@@ -63,7 +63,7 @@
 
                 <n-tooltip v-else placement="bottom" trigger="hover">
                   <template #trigger>
-                    <n-button size="small" @click="handleSelect(item.key)">
+                    <n-button size="small" aria-label="编辑项目" @click="handleSelect(item.key)">
                       <template #icon>
                         <component :is="item.icon"></component>
                       </template>
@@ -82,18 +82,14 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, PropType } from 'vue'
-import { renderIcon, renderLang,  requireErrorImg } from '@/utils'
+import { computed, reactive, PropType } from 'vue'
+import { renderIcon, renderLang, requireErrorImg, requireNoImage } from '@/utils'
 import { icon } from '@/plugins'
 import { MacOsControlBtn } from '@/components/Tips/MacOsControlBtn'
 import { Chartype } from '../../index.d'
-import { log } from 'console'
 const {
   EllipsisHorizontalCircleSharpIcon,
-  CopyIcon,
   TrashIcon,
-  PencilIcon,
-  DownloadIcon,
   BrowsersOutlineIcon,
   HammerIcon,
   SendIcon
@@ -118,7 +114,7 @@ const fnBtnList = reactive([
   }
 ])
 
-const selectOptions = ref([
+const selectOptions = computed(() => [
   {
     label: renderLang('global.r_preview'),
     key: 'preview',

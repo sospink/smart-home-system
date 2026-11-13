@@ -22,11 +22,11 @@ npm run dev
 
 默认访问地址：
 
-- `http://localhost:5173`
+- `http://localhost:8081`
 
 ## 本地联调说明
 
-- Vite 已代理 `/api` 到 `http://127.0.0.1:8080`
+- Vite 已代理 `/api` 到 `http://127.0.0.1:8082`
 - 后端服务启动后，前端会直接通过 `/api/v1/*` 发起请求
 - 当前优先联调接口：
   - `POST /api/v1/auth/login`

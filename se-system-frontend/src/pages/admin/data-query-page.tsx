@@ -3,16 +3,20 @@ import {
   ProFormSelect,
   ProFormText,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useQuery } from "@tanstack/react-query";
 import { Alert, Empty, Space, Tag } from "antd";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { getRequestErrorDescription } from "../../lib/request";
-import { queryData } from "../../services/data-services";
+import { getDataFilterOptions, queryData } from "../../services/data-services";
 import { listDevices } from "../../services/devices";
 import { useAuthStore } from "../../stores/auth-store";
 import type { DataQueryItem } from "../../types/api";
@@ -21,6 +25,7 @@ interface QueryFilters {
   keyword: string;
   deviceId?: number;
   sourceType: string;
+  sourceScope: "real" | "sample" | "all";
   metricType: string;
   startAt?: string;
   endAt?: string;
@@ -34,6 +39,7 @@ interface PaginationState {
 const initialFilters: QueryFilters = {
   keyword: "",
   sourceType: "",
+  sourceScope: "real",
   metricType: "",
 };
 
@@ -53,15 +59,39 @@ function formatDateTime(value?: string | null) {
   }).format(new Date(value));
 }
 
+function formatDataValue(record: DataQueryItem) {
+  if (record.metric_type === "switch_state") {
+    return record.string_value === "on" ? "开启" : "关闭";
+  }
+  if (record.metric_type === "online") {
+    return record.string_value === "online" || record.numeric_value >= 0.5 ? "在线" : "离线";
+  }
+  return `${record.numeric_value}${record.unit ? ` ${record.unit}` : ""}`;
+}
+
 // 合同第49条：数据查询页需支持时间、设备和数据类型组合查询。
 export function DataQueryPage() {
   const currentUser = useAuthStore((state) => state.user);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
   const [filters, setFilters] = useState<QueryFilters>(initialFilters);
+  const [optionsScope, setOptionsScope] = useState<QueryFilters["sourceScope"]>("real");
   const [pagination, setPagination] = useState<PaginationState>({ current: 1, pageSize: 10 });
 
   const devicesQuery = useQuery({
-    queryKey: ["data-query-device-options"],
-    queryFn: () => listDevices({ page: 1, pageSize: 100 }),
+    queryKey: ["data-query-device-options", optionsScope],
+    queryFn: () => listDevices({ page: 1, pageSize: 100, sourceScope: optionsScope }),
+    enabled: platformReachable,
+  });
+
+  const filterOptionsQuery = useQuery({
+    queryKey: ["data-filter-options", optionsScope],
+    queryFn: () => getDataFilterOptions(optionsScope),
+    enabled: platformReachable,
   });
 
   const queryResult = useQuery({
@@ -72,22 +102,35 @@ export function DataQueryPage() {
         pageSize: pagination.pageSize,
         deviceId: filters.deviceId,
         sourceType: filters.sourceType,
+        sourceScope: filters.sourceScope,
         metricType: filters.metricType,
         keyword: filters.keyword,
         startAt: filters.startAt,
         endAt: filters.endAt,
       }),
+    enabled: platformReachable,
   });
 
-  const items = useMemo(() => queryResult.data?.items ?? [], [queryResult.data?.items]);
-  const numericCount = useMemo(() => items.filter((item) => item.numeric_value > 0).length, [items]);
+  const queryUnavailable = !platformReachable || queryResult.isError;
+  const queryDataReady = !queryUnavailable && Boolean(queryResult.data);
+  const deviceOptions = platformReachable && !devicesQuery.isError
+    ? devicesQuery.data?.items ?? []
+    : [];
+  const filterOptions = platformReachable && !filterOptionsQuery.isError
+    ? filterOptionsQuery.data
+    : undefined;
+  const items = useMemo(
+    () => (queryUnavailable ? [] : queryResult.data?.items ?? []),
+    [queryResult.data?.items, queryUnavailable],
+  );
+  const metricCount = useMemo(() => new Set(items.map((item) => item.metric_type)).size, [items]);
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <div className="table-summary">
-        <StatisticCard statistic={{ title: "查询结果", value: queryResult.data?.total ?? 0, suffix: "条" }} />
-        <StatisticCard statistic={{ title: "当前页", value: items.length, suffix: "条" }} />
-        <StatisticCard statistic={{ title: "数值类结果", value: numericCount, suffix: "条" }} />
+        <StatisticCard statistic={{ title: "查询结果", value: queryDataReady ? queryResult.data?.total ?? 0 : "-", suffix: "条" }} />
+        <StatisticCard statistic={{ title: "当前页", value: queryDataReady ? items.length : "-", suffix: "条" }} />
+        <StatisticCard statistic={{ title: "当前页指标", value: queryDataReady ? metricCount : "-", suffix: "类" }} />
         <StatisticCard statistic={{ title: "组合查询", value: "时间 / 设备 / 类型" }} />
       </div>
 
@@ -107,6 +150,15 @@ export function DataQueryPage() {
         />
       ) : null}
 
+      {filterOptionsQuery.isError ? (
+        <Alert
+          showIcon
+          type="warning"
+          message="数据筛选项加载失败"
+          description={getRequestErrorDescription(filterOptionsQuery.error, "当前无法获取数据来源和指标选项，请稍后重试。")}
+        />
+      ) : null}
+
       {queryResult.isError ? (
         <Alert
           showIcon
@@ -116,11 +168,11 @@ export function DataQueryPage() {
         />
       ) : null}
 
-      <QueryFilter
-        defaultCollapsed={false}
-        submitter={{ searchConfig: { submitText: "执行查询", resetText: "重置条件" } }}
+      <StandardFilterCard
+        title="数据查询"
         onReset={async () => {
           setFilters(initialFilters);
+          setOptionsScope("real");
           setPagination({ current: 1, pageSize: 10 });
           return true;
         }}
@@ -130,6 +182,7 @@ export function DataQueryPage() {
             keyword: values.keyword ?? "",
             deviceId: values.device_id,
             sourceType: values.source_type ?? "",
+            sourceScope: values.source_scope ?? "real",
             metricType: values.metric_type ?? "",
             startAt: rangeValue?.[0]?.toDate().toISOString(),
             endAt: rangeValue?.[1]?.toDate().toISOString(),
@@ -138,12 +191,26 @@ export function DataQueryPage() {
           return true;
         }}
       >
+        <ProFormSelect
+          name="source_scope"
+          label="数据范围"
+          initialValue="real"
+          fieldProps={{
+            allowClear: false,
+            onChange: (value) => setOptionsScope(value as QueryFilters["sourceScope"]),
+          }}
+          options={[
+            { label: "真实数据", value: "real" },
+            { label: "平台样例", value: "sample" },
+            { label: "全部数据", value: "all" },
+          ]}
+        />
         <ProFormText name="keyword" label="关键字" placeholder="设备名称 / ProductKey / 载荷内容" />
         <ProFormSelect
           name="device_id"
           label="设备"
           fieldProps={{ allowClear: true }}
-          options={(devicesQuery.data?.items ?? []).map((item) => ({
+          options={deviceOptions.map((item) => ({
             label: item.name,
             value: item.id,
           }))}
@@ -152,47 +219,41 @@ export function DataQueryPage() {
           name="source_type"
           label="数据来源"
           fieldProps={{ allowClear: true }}
-          options={[
-            { label: "状态数据", value: "status" },
-            { label: "传感器数据", value: "sensor" },
-            { label: "操作日志", value: "operation" },
-          ]}
+          options={(filterOptions?.source_types ?? []).map((item) => ({
+            label: `${item.label}（${item.count}）`,
+            value: item.value,
+          }))}
         />
         <ProFormSelect
           name="metric_type"
           label="指标类型"
           fieldProps={{ allowClear: true }}
-          options={[
-            "online_rate",
-            "response_time",
-            "temperature",
-            "humidity",
-            "pm25",
-            "command_count",
-            "success_rate",
-            "energy_kwh",
-          ].map((item) => ({
-            label: item,
-            value: item,
+          options={(filterOptions?.metric_types ?? []).map((item) => ({
+            label: `${item.label}${item.unit ? `（${item.unit}）` : ""} · ${item.count} 条`,
+            value: item.value,
           }))}
         />
         <ProFormDateTimeRangePicker name="time_range" label="时间范围" />
-      </QueryFilter>
+      </StandardFilterCard>
 
       <ProTable<DataQueryItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={queryResult.isLoading}
+        loading={queryResult.isLoading && !queryUnavailable}
         dataSource={items}
         locale={{
-          emptyText: queryResult.isLoading ? "数据查询中" : <Empty description="当前筛选条件下暂无查询结果" />,
+          emptyText: queryUnavailable
+            ? <Empty description="平台服务暂不可达，正在等待自动恢复" />
+            : queryResult.isLoading
+              ? "数据查询中"
+              : <Empty description="当前筛选条件下暂无查询结果" />,
         }}
         headerTitle="数据查询结果"
         pagination={{
           current: pagination.current,
           pageSize: pagination.pageSize,
-          total: queryResult.data?.total ?? 0,
+          total: queryUnavailable ? 0 : queryResult.data?.total ?? 0,
           position: ["bottomRight"],
           onChange: (page, pageSize) => setPagination({ current: page, pageSize }),
         }}
@@ -211,22 +272,28 @@ export function DataQueryPage() {
             render: (_, record) => <HorizontalText value={record.product_key} copyable maxWidth={140} />,
           },
           {
+            title: "数据性质",
+            dataIndex: "is_sample",
+            width: 110,
+            render: (_, record) => record.is_sample ? <Tag>平台样例</Tag> : <Tag color="success">真实数据</Tag>,
+          },
+          {
             title: "数据来源",
             dataIndex: "source_type",
             width: 120,
-            render: (_, record) => <Tag>{record.source_type}</Tag>,
+            render: (_, record) => <Tag>{record.source_label || record.source_type}</Tag>,
           },
           {
             title: "指标类型",
             dataIndex: "metric_type",
             width: 140,
-            render: (_, record) => <Tag color="blue">{record.metric_type}</Tag>,
+            render: (_, record) => <Tag color="blue">{record.metric_label || record.metric_type}</Tag>,
           },
           {
             title: "数值",
             dataIndex: "numeric_value",
             width: 120,
-            render: (_, record) => `${record.numeric_value}${record.unit ? ` ${record.unit}` : ""}`,
+            render: (_, record) => formatDataValue(record),
           },
           {
             title: "上报时间",

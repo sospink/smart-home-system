@@ -136,7 +136,7 @@ func (s *ProjectService) ListProjects(
 		dbQuery = dbQuery.Where("status = ?", status)
 	}
 
-	targetType := normalizeProjectTargetType(query.TargetType)
+	targetType := normalizeProjectTargetTypeFilter(query.TargetType)
 	if targetType != "" {
 		dbQuery = dbQuery.Where("target_type = ?", targetType)
 	}
@@ -177,6 +177,15 @@ func (s *ProjectService) CreateProject(
 	if err != nil {
 		return nil, err
 	}
+	if s.amis != nil {
+		// 新项目统计必须来自实际默认低代码 Schema，禁止沿用前端向导中的展示估值。
+		defaultSchemaJSON := s.amis.GetDefaultSchemaJSON(project)
+		project.ComponentCount = countAmisComponents(defaultSchemaJSON)
+		project.ModuleCount = countAmisModules(defaultSchemaJSON)
+	}
+	if err := s.ensureProjectCodeUnique(ctx, project.TenantCode, project.ProjectCode, 0); err != nil {
+		return nil, err
+	}
 
 	if err := s.db.WithContext(ctx).Create(project).Error; err != nil {
 		return nil, fmt.Errorf("创建应用项目失败: %w", err)
@@ -211,20 +220,18 @@ func (s *ProjectService) UpdateProject(
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureProjectCodeUnique(ctx, currentTenantCode, nextProject.ProjectCode, project.ID); err != nil {
+		return nil, err
+	}
 	project.TenantCode = nextProject.TenantCode
 	project.Name = nextProject.Name
 	project.ProjectCode = nextProject.ProjectCode
 	project.TargetType = nextProject.TargetType
-	project.Status = nextProject.Status
 	project.TemplateName = nextProject.TemplateName
-	project.ModuleCount = nextProject.ModuleCount
-	project.ComponentCount = nextProject.ComponentCount
 	project.OwnerName = nextProject.OwnerName
 	project.Description = nextProject.Description
 	project.EntryPath = nextProject.EntryPath
-	project.Domain = nextProject.Domain
-	project.LatestVersion = nextProject.LatestVersion
-	project.LastPublishedAt = nextProject.LastPublishedAt
+	// 状态、组件统计、版本和发布信息只允许由低代码、版本与发布服务回写。
 
 	if err := s.db.WithContext(ctx).Save(&project).Error; err != nil {
 		return nil, fmt.Errorf("保存应用项目失败: %w", err)
@@ -273,14 +280,20 @@ func (s *ProjectService) ImportProjects(
 	inputs []ProjectInput,
 ) (*ProjectImportResult, error) {
 	imported := make([]ProjectListItem, 0, len(inputs))
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		transactionService := s.withTransaction(tx)
+		for _, input := range inputs {
+			project, err := transactionService.CreateProject(ctx, input)
+			if err != nil {
+				return err
+			}
 
-	for _, input := range inputs {
-		project, err := s.CreateProject(ctx, input)
-		if err != nil {
-			return nil, err
+			imported = append(imported, *project)
 		}
-
-		imported = append(imported, *project)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &ProjectImportResult{
@@ -295,26 +308,71 @@ func (s *ProjectService) ImportProjectBundles(
 	inputs []ProjectImportInput,
 ) (*ProjectImportResult, error) {
 	imported := make([]ProjectListItem, 0, len(inputs))
-
-	for _, input := range inputs {
-		project, err := s.CreateProject(ctx, input.ProjectInput)
-		if err != nil {
-			return nil, err
-		}
-
-		if s.amis != nil {
-			if err := s.amis.RestoreProjectPage(ctx, project.ID, input.LowCodePage, project.OwnerName); err != nil {
-				return nil, err
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		transactionService := s.withTransaction(tx)
+		for _, input := range inputs {
+			project, err := transactionService.CreateProject(ctx, input.ProjectInput)
+			if err != nil {
+				return err
 			}
-		}
 
-		imported = append(imported, *project)
+			// 项目与低代码页面必须在同一事务内恢复，避免批量导入中途失败后残留半成品。
+			if transactionService.amis != nil {
+				if err := transactionService.amis.RestoreProjectPage(ctx, project.ID, input.LowCodePage, project.OwnerName); err != nil {
+					return err
+				}
+			}
+
+			imported = append(imported, *project)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	return &ProjectImportResult{
 		Imported: len(imported),
 		Items:    imported,
 	}, nil
+}
+
+// withTransaction 负责把项目与 Amis 服务切换到同一个数据库事务句柄。
+func (s *ProjectService) withTransaction(tx *gorm.DB) *ProjectService {
+	transactionService := *s
+	transactionService.db = tx
+	if s.amis != nil {
+		amisService := *s.amis
+		amisService.db = tx
+		transactionService.amis = &amisService
+	}
+
+	return &transactionService
+}
+
+// ensureProjectCodeUnique 负责校验项目编码只在当前工作空间内唯一，并返回可读中文错误。
+func (s *ProjectService) ensureProjectCodeUnique(
+	ctx context.Context,
+	tenantCode string,
+	projectCode string,
+	currentProjectID uint,
+) error {
+	query := s.db.WithContext(ctx).
+		Model(&model.AppProject{}).
+		Where("tenant_code = ? AND project_code = ?", tenantCode, projectCode)
+	if currentProjectID > 0 {
+		query = query.Where("id <> ?", currentProjectID)
+	}
+
+	var duplicateCount int64
+	if err := query.Count(&duplicateCount).Error; err != nil {
+		return fmt.Errorf("检查应用项目编码是否重复失败: %w", err)
+	}
+	if duplicateCount > 0 {
+		return fmt.Errorf("当前工作空间已存在编码为 %s 的应用项目", projectCode)
+	}
+
+	return nil
 }
 
 // ExportProject 负责导出指定应用项目的 JSON 结构。
@@ -363,49 +421,27 @@ func (s *ProjectService) buildProjectModel(ctx context.Context, input ProjectInp
 	}
 
 	targetType := normalizeProjectTargetType(input.TargetType)
-	status := normalizeProjectStatus(input.Status)
 	projectCode := strings.TrimSpace(input.ProjectCode)
 	if projectCode == "" {
 		projectCode = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(input.Name), " ", "-"))
 	}
 
-	moduleCount := input.ModuleCount
-	if moduleCount < 0 {
-		moduleCount = 0
-	}
-
-	componentCount := input.ComponentCount
-	if componentCount < 0 {
-		componentCount = 0
-	}
-
-	version := strings.TrimSpace(input.LatestVersion)
-	if version == "" {
-		version = "v1.0.0"
-	}
-
-	domain := strings.TrimSpace(input.Domain)
-	var lastPublishedAt *time.Time
-	if domain != "" || status == "published" {
-		now := time.Now()
-		lastPublishedAt = &now
-	}
-
+	// 新建和导入项目始终从草稿态开始；版本、域名和统计由真实业务链路生成。
 	return &model.AppProject{
 		TenantCode:      tenantCode,
 		Name:            strings.TrimSpace(input.Name),
 		ProjectCode:     projectCode,
 		TargetType:      targetType,
-		Status:          status,
+		Status:          "draft",
 		TemplateName:    strings.TrimSpace(input.TemplateName),
-		ModuleCount:     moduleCount,
-		ComponentCount:  componentCount,
+		ModuleCount:     0,
+		ComponentCount:  0,
 		OwnerName:       normalizeProjectOwner(input.OwnerName),
 		Description:     strings.TrimSpace(input.Description),
 		EntryPath:       normalizeProjectEntryPath(input.EntryPath, projectCode),
-		Domain:          domain,
-		LatestVersion:   version,
-		LastPublishedAt: lastPublishedAt,
+		Domain:          "",
+		LatestVersion:   "v1.0.0",
+		LastPublishedAt: nil,
 	}, nil
 }
 
@@ -448,6 +484,14 @@ func normalizeProjectTargetType(value string) string {
 	default:
 		return "Web"
 	}
+}
+
+// normalizeProjectTargetTypeFilter 负责整理项目列表筛选值，空值表示同时查询 Web 与 H5 项目。
+func normalizeProjectTargetTypeFilter(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return normalizeProjectTargetType(value)
 }
 
 // normalizeProjectStatus 负责统一项目状态字段。

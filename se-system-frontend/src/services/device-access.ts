@@ -3,14 +3,14 @@ import type {
   ApiResponse,
   DeviceAccessPolicyItem,
   DeviceAccessPolicyListParams,
+  DeviceAccessPolicyListResult,
   DeviceAccessPolicyPayload,
-  PaginatedList,
 } from "../types/api";
 
 export function listDeviceAccessPolicies(params: DeviceAccessPolicyListParams) {
   return request
     .get<
-      ApiResponse<PaginatedList<DeviceAccessPolicyItem>>
+      ApiResponse<DeviceAccessPolicyListResult>
     >("/device-access/policies", { params })
     .then((response) => response.data.data);
 }

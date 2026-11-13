@@ -1,22 +1,23 @@
-import { ExportOutlined, ImportOutlined, PlusOutlined } from '@ant-design/icons'
+import { DeleteOutlined, EditOutlined, ExportOutlined, HistoryOutlined, ImportOutlined, MoreOutlined, PlusOutlined } from '@ant-design/icons'
 import {
   ModalForm,
   ProCard,
-  ProFormDigit,
   ProFormSelect,
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from '@ant-design/pro-components'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Button, Space, Tag, Typography } from 'antd'
-import { useState } from 'react'
+import { Alert, App, Button, Dropdown, Popconfirm, Space, Tag, Typography } from 'antd'
+import { useState, useSyncExternalStore } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { StandardFilterCard } from '../../components/common/standard-filter-card'
+import { getPlatformConnectivitySnapshot, isPlatformQueryDataFresh, subscribePlatformConnectivity } from '../../lib/platform-connectivity'
 import { getRequestErrorDescription } from '../../lib/request'
-import { createProject, exportProject, importProjects, listProjects, updateProject } from '../../services/projects'
+import { createProject, deleteProject, exportProject, importProjects, listProjects, updateProject } from '../../services/projects'
+import { useActiveProjectStore } from '../../stores/active-project-store'
 import { useAuthStore } from '../../stores/auth-store'
 import type { AppProjectItem, AppProjectPayload, AppProjectLowCodePage, ImportProjectsPayload } from '../../types/api'
 
@@ -39,6 +40,32 @@ const initialFilters: ProjectFilters = {
   keyword: '',
   status: '',
   targetType: '',
+}
+
+function renderProjectStatus(status: AppProjectItem['status']) {
+  const statusMeta = {
+    draft: { color: 'processing', label: '草稿' },
+    published: { color: 'success', label: '已发布' },
+    archived: { color: 'default', label: '已归档' },
+  } as const
+  const meta = statusMeta[status]
+
+  return <Tag color={meta.color}>{meta.label}</Tag>
+}
+
+function formatDateTime(value?: string | null) {
+  if (!value) {
+    return '-'
+  }
+
+  return new Intl.DateTimeFormat('zh-CN', {
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(value))
 }
 
 function normalizeProjectCode(value: string) {
@@ -71,12 +98,24 @@ export function AppProjectsPage() {
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((state) => state.user)
+  const activeProjectId = useActiveProjectStore((state) => state.activeProjectId)
+  const setActiveProjectId = useActiveProjectStore((state) => state.setActiveProjectId)
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  )
 
   const [filters, setFilters] = useState<ProjectFilters>(initialFilters)
   const [pagination, setPagination] = useState<PaginationState>({ current: 1, pageSize: 10 })
-  const [createVisible, setCreateVisible] = useState(false)
-  const [importVisible, setImportVisible] = useState(false)
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable
+  const [createRecoveryAt, setCreateRecoveryAt] = useState<number | null | undefined>()
+  const [importRecoveryAt, setImportRecoveryAt] = useState<number | null | undefined>()
   const [editingProject, setEditingProject] = useState<AppProjectItem | null>(null)
+  const [editingRecoveryAt, setEditingRecoveryAt] = useState<number | null | undefined>()
+  const createVisible = platformReachable && createRecoveryAt !== undefined && createRecoveryAt === connectivity.lastRecoveredAt
+  const importVisible = platformReachable && importRecoveryAt !== undefined && importRecoveryAt === connectivity.lastRecoveredAt
+  const editVisible = platformReachable && editingProject !== null && editingRecoveryAt === connectivity.lastRecoveredAt
 
   const projectsQuery = useQuery({
     queryKey: ['app-projects', filters, pagination],
@@ -88,19 +127,29 @@ export function AppProjectsPage() {
         status: filters.status,
         category: filters.targetType,
       }),
+    enabled: platformReachable,
   })
 
-  const projectItems = projectsQuery.data?.items ?? []
+  const projectQueryFresh = isPlatformQueryDataFresh(projectsQuery.dataUpdatedAt, connectivity.lastRecoveredAt)
+  const projectDataUnavailable = projectsQuery.isError || !platformReachable || !projectQueryFresh
+  const projectItems = projectDataUnavailable ? [] : projectsQuery.data?.items ?? []
   const draftCount = projectItems.filter((item) => item.status === 'draft').length
   const publishedCount = projectItems.filter((item) => item.status === 'published').length
+  const projectStatsUnavailable = projectDataUnavailable || !projectsQuery.data
+  const projectActionsUnavailable = projectDataUnavailable || !projectsQuery.data
   const maxProjectCapacity = 20
+
+  const invalidateProjectQueries = () => {
+    void queryClient.invalidateQueries({ queryKey: ['app-projects'] })
+    void queryClient.invalidateQueries({ queryKey: ['project-options'] })
+  }
 
   const createMutation = useMutation({
     mutationFn: (payload: AppProjectPayload) => createProject(payload),
     onSuccess: () => {
       message.success('创建应用项目成功')
-      setCreateVisible(false)
-      void queryClient.invalidateQueries({ queryKey: ['app-projects'] })
+      setCreateRecoveryAt(undefined)
+      invalidateProjectQueries()
     },
     onError: (error) => {
       message.error(getRequestErrorDescription(error, '创建应用项目失败'))
@@ -113,7 +162,7 @@ export function AppProjectsPage() {
     onSuccess: () => {
       message.success('保存应用项目成功')
       setEditingProject(null)
-      void queryClient.invalidateQueries({ queryKey: ['app-projects'] })
+      invalidateProjectQueries()
     },
     onError: (error) => {
       message.error(getRequestErrorDescription(error, '保存应用项目失败'))
@@ -124,15 +173,34 @@ export function AppProjectsPage() {
     mutationFn: (projects: AppProjectPayload[]) => importProjects({ projects }),
     onSuccess: (result) => {
       message.success(`导入应用项目成功，共导入 ${result.imported} 个项目`)
-      setImportVisible(false)
-      void queryClient.invalidateQueries({ queryKey: ['app-projects'] })
+      setImportRecoveryAt(undefined)
+      invalidateProjectQueries()
     },
     onError: (error) => {
       message.error(getRequestErrorDescription(error, '导入应用项目失败'))
     },
   })
 
+  const deleteMutation = useMutation({
+    mutationFn: (projectId: number) => deleteProject(projectId),
+    onSuccess: (_, projectId) => {
+      message.success('删除应用项目成功')
+      if (activeProjectId === projectId) {
+        setActiveProjectId(null)
+      }
+      invalidateProjectQueries()
+    },
+    onError: (error) => {
+      message.error(getRequestErrorDescription(error, '删除应用项目失败'))
+    },
+  })
+
   const handleExport = async (project: AppProjectItem) => {
+    if (projectActionsUnavailable) {
+      message.warning('平台服务暂不可用，当前不能导出应用项目')
+      return
+    }
+
     try {
       const response = await exportProject(project.id)
       const contentDisposition = response.headers['content-disposition'] as string | undefined
@@ -151,6 +219,11 @@ export function AppProjectsPage() {
   }
 
   const handleContinueBuild = (project: AppProjectItem) => {
+    if (projectActionsUnavailable) {
+      message.warning('平台服务暂不可用，当前不能继续开发')
+      return
+    }
+
     navigate(`/ide/editor?projectId=${project.id}`)
     message.success(`已切换到项目“${project.name}”继续开发`)
   }
@@ -168,23 +241,9 @@ export function AppProjectsPage() {
           { label: 'H5', value: 'H5' },
         ]}
       />
-      <ProFormSelect
-        name="status"
-        label="项目状态"
-        initialValue="draft"
-        options={[
-          { label: '草稿', value: 'draft' },
-          { label: '已发布', value: 'published' },
-          { label: '已归档', value: 'archived' },
-        ]}
-      />
       <ProFormText name="template_name" label="模板名称" />
-      <ProFormDigit name="module_count" label="模块数" min={0} />
-      <ProFormDigit name="component_count" label="组件数" min={0} />
       <ProFormText name="owner_name" label="负责人" initialValue={currentUser?.display_name ?? ''} />
       <ProFormText name="entry_path" label="入口路径" />
-      <ProFormText name="domain" label="访问域名" />
-      <ProFormText name="latest_version" label="当前版本" />
       <ProFormTextArea name="description" label="项目说明" />
     </>
   )
@@ -192,24 +251,22 @@ export function AppProjectsPage() {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <div className="table-summary">
-        <StatisticCard statistic={{ title: '项目总数', value: projectsQuery.data?.total ?? 0, suffix: '个' }} />
-        <StatisticCard statistic={{ title: '草稿项目', value: draftCount, suffix: '个' }} />
-        <StatisticCard statistic={{ title: '已发布项目', value: publishedCount, suffix: '个' }} />
+        <StatisticCard statistic={{ title: '项目总数', value: projectsQuery.data?.total ?? 0, suffix: projectStatsUnavailable ? undefined : '个', formatter: projectStatsUnavailable ? () => '-' : undefined }} />
+        <StatisticCard statistic={{ title: '当前页草稿', value: draftCount, suffix: projectStatsUnavailable ? undefined : '个', formatter: projectStatsUnavailable ? () => '-' : undefined }} />
+        <StatisticCard statistic={{ title: '当前页已发布', value: publishedCount, suffix: projectStatsUnavailable ? undefined : '个', formatter: projectStatsUnavailable ? () => '-' : undefined }} />
         <StatisticCard statistic={{ title: '支持容量', value: `${maxProjectCapacity}+`, description: '单用户可持续创建多个应用项目' }} />
       </div>
 
       <ProCard title="应用项目管理">
         <Typography.Text type="secondary">
-          当前页面支持创建、编辑、导入、导出和继续开发，便于在项目、工作台和发布链路之间快速切换。
+          支持创建、保存、导入、导出、删除和继续开发，项目数据按当前工作空间隔离，并衔接版本、打包与发布链路。
         </Typography.Text>
       </ProCard>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          submitter={{ searchConfig: { submitText: '应用筛选', resetText: '重置条件' } }}
-          initialValues={initialFilters}
-          onFinish={async (values) => {
+      <StandardFilterCard
+        title="应用筛选"
+        initialValues={initialFilters}
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? '',
               status: values.status ?? '',
@@ -217,8 +274,8 @@ export function AppProjectsPage() {
             })
             setPagination((current) => ({ ...current, current: 1 }))
             return true
-          }}
-        >
+        }}
+      >
           <ProFormText name="keyword" label="关键字" placeholder="项目名称 / 编码 / 模板" />
           <ProFormSelect
             name="status"
@@ -237,28 +294,38 @@ export function AppProjectsPage() {
               { label: 'H5', value: 'H5' },
             ]}
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
+
+      {platformReachable && projectsQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="应用项目加载失败"
+          description={getRequestErrorDescription(projectsQuery.error, '当前无法读取应用项目，请稍后重试。')}
+          action={<Button onClick={() => void projectsQuery.refetch()}>重新加载</Button>}
+        />
+      ) : null}
 
       <ProTable<AppProjectItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={projectsQuery.isLoading}
+        locale={{ emptyText: projectDataUnavailable ? '平台服务暂不可达，正在等待自动恢复' : '暂无应用项目' }}
+        loading={platformReachable && (projectsQuery.isLoading || projectsQuery.isFetching)}
         headerTitle="应用项目列表"
         dataSource={projectItems}
         toolBarRender={() => [
-          <Button key="create" type="primary" icon={<PlusOutlined />} onClick={() => setCreateVisible(true)}>
+          <Button key="create" type="primary" icon={<PlusOutlined />} disabled={projectActionsUnavailable} onClick={() => setCreateRecoveryAt(connectivity.lastRecoveredAt)}>
             新建项目
           </Button>,
-          <Button key="import" icon={<ImportOutlined />} onClick={() => setImportVisible(true)}>
+          <Button key="import" icon={<ImportOutlined />} disabled={projectActionsUnavailable} onClick={() => setImportRecoveryAt(connectivity.lastRecoveredAt)}>
             导入项目
           </Button>,
         ]}
         pagination={{
           current: pagination.current,
           pageSize: pagination.pageSize,
-          total: projectsQuery.data?.total ?? 0,
+          total: projectDataUnavailable ? 0 : projectsQuery.data?.total ?? 0,
           onChange: (current, pageSize) => setPagination({ current, pageSize }),
         }}
         scroll={{ x: 'max-content', scrollToFirstRowOnChange: true }}
@@ -269,36 +336,79 @@ export function AppProjectsPage() {
           { title: '模板名称', dataIndex: 'template_name', width: 150, render: (value) => value || '-' },
           { title: '模块 / 组件', width: 120, render: (_, record) => `${record.module_count} / ${record.component_count}` },
           { title: '负责人', dataIndex: 'owner_name', width: 120 },
-          { title: '状态', dataIndex: 'status', width: 120, render: (_, record) => <Tag color={record.status === 'published' ? 'success' : record.status === 'draft' ? 'processing' : 'default'}>{record.status}</Tag> },
+          { title: '状态', dataIndex: 'status', width: 120, render: (_, record) => renderProjectStatus(record.status) },
           { title: '当前版本', dataIndex: 'latest_version', width: 120 },
           { title: '入口路径', dataIndex: 'entry_path', width: 200, ellipsis: true, render: (value) => value || '-' },
-          { title: '更新时间', dataIndex: 'updated_at', width: 180 },
+          { title: '更新时间', dataIndex: 'updated_at', width: 180, render: (_, record) => formatDateTime(record.updated_at) },
           {
             title: '操作',
             key: 'option',
             width: 240,
             fixed: 'right',
             render: (_, record) => (
-              <Space size={8} wrap>
-                <Button type="link" onClick={() => handleContinueBuild(record)}>继续开发</Button>
-                <Button type="link" onClick={() => setEditingProject(record)}>编辑</Button>
-                <Button type="link" icon={<ExportOutlined />} onClick={() => void handleExport(record)}>导出</Button>
-                <Button type="link" onClick={() => navigate('/admin/apps/versions', { state: { projectId: record.id } })}>版本</Button>
+              <Space size={8}>
+                <Button size="small" type="primary" disabled={projectActionsUnavailable} onClick={() => handleContinueBuild(record)}>继续开发</Button>
+                <Button size="small" icon={<HistoryOutlined />} disabled={projectActionsUnavailable} onClick={() => navigate(`/admin/apps/versions?projectId=${record.id}`)}>版本</Button>
+                <Dropdown
+                  disabled={projectActionsUnavailable}
+                  menu={{
+                    items: [
+                      { key: 'edit', icon: <EditOutlined />, label: '编辑项目' },
+                      { key: 'export', icon: <ExportOutlined />, label: '导出项目' },
+                    ],
+                    onClick: ({ key }) => {
+                      if (key === 'edit') {
+                        setEditingProject(record)
+                        setEditingRecoveryAt(connectivity.lastRecoveredAt)
+                        return
+                      }
+                      if (key === 'export') {
+                        void handleExport(record)
+                        return
+                      }
+                    },
+                  }}
+                  popupRender={(menu) => (
+                    <div>
+                      {menu}
+                      <div style={{ padding: 8 }}>
+                        <Popconfirm
+                          title="确认删除应用项目？"
+                          description="删除后将同步移除项目下的版本、打包、发布和低代码页面记录。"
+                          okText="确认删除"
+                          cancelText="取消"
+                          onConfirm={() => {
+                            if (projectActionsUnavailable) {
+                              message.warning('平台服务暂不可用，当前不能删除应用项目')
+                              return
+                            }
+                            void deleteMutation.mutateAsync(record.id)
+                          }}
+                        >
+                          <Button danger block size="small" icon={<DeleteOutlined />}>删除项目</Button>
+                        </Popconfirm>
+                      </div>
+                    </div>
+                  )}
+                >
+                  <Button size="small" icon={<MoreOutlined />}>更多</Button>
+                </Dropdown>
               </Space>
             ),
           },
         ]}
       />
 
-      <Typography.Text type="secondary">
-        当前页面已覆盖创建、保存、导入、导出四类关键动作，支持容量展示为 {maxProjectCapacity}+。
-      </Typography.Text>
-
       <ModalForm<AppProjectPayload>
         title="新建应用项目"
         open={createVisible}
-        modalProps={{ destroyOnClose: true, onCancel: () => setCreateVisible(false) }}
+        modalProps={{ destroyOnHidden: true, onCancel: () => setCreateRecoveryAt(undefined) }}
+        submitter={{ submitButtonProps: { disabled: projectActionsUnavailable } }}
         onFinish={async (values) => {
+          if (projectActionsUnavailable) {
+            message.warning('平台服务暂不可用，当前不能新建应用项目')
+            return false
+          }
           const payload: AppProjectPayload = {
             ...values,
             project_code: values.project_code || normalizeProjectCode(values.name ?? ''),
@@ -312,11 +422,15 @@ export function AppProjectsPage() {
 
       <ModalForm<AppProjectPayload>
         title="编辑应用项目"
-        open={Boolean(editingProject)}
+        open={editVisible}
         initialValues={editingProject ?? undefined}
-        modalProps={{ destroyOnClose: true, onCancel: () => setEditingProject(null) }}
+        modalProps={{ destroyOnHidden: true, onCancel: () => setEditingProject(null) }}
+        submitter={{ submitButtonProps: { disabled: projectActionsUnavailable } }}
         onFinish={async (values) => {
-          if (!editingProject) {
+          if (!editingProject || projectActionsUnavailable) {
+            if (projectActionsUnavailable) {
+              message.warning('平台服务暂不可用，当前不能保存应用项目')
+            }
             return false
           }
           await updateMutation.mutateAsync({
@@ -332,8 +446,13 @@ export function AppProjectsPage() {
       <ModalForm<ImportFormValues>
         title="导入应用项目"
         open={importVisible}
-        modalProps={{ destroyOnClose: true, onCancel: () => setImportVisible(false) }}
+        modalProps={{ destroyOnHidden: true, onCancel: () => setImportRecoveryAt(undefined) }}
+        submitter={{ submitButtonProps: { disabled: projectActionsUnavailable } }}
         onFinish={async (values) => {
+          if (projectActionsUnavailable) {
+            message.warning('平台服务暂不可用，当前不能导入应用项目')
+            return false
+          }
           try {
             const projects = parseImportPayload(values.payload)
             await importMutation.mutateAsync(projects)
@@ -349,7 +468,7 @@ export function AppProjectsPage() {
           label="导入 JSON"
           rules={[{ required: true }]}
           fieldProps={{ rows: 10 }}
-          extra='支持两种格式：`[{...}]` 或 `{ "projects": [{...}] }`'
+          extra='支持两种格式：`[{...}]` 或 `{ "projects": [{...}] }`。导入内容中的状态、版本、域名和组件统计由系统重新计算。'
         />
       </ModalForm>
     </Space>

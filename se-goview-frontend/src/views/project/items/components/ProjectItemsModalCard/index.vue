@@ -26,16 +26,18 @@
         <!-- 中间 -->
         <div class="list-content-img">
           <img
-            :src="cardData?.image"
+            :src="cardData?.image || requireNoImage()"
             :alt="cardData?.title"
+            @error="handleImageError"
           />
         </div>
       </div>
       <template #action>
         <n-space class="list-footer" justify="space-between">
           <n-text depth="3">
-            {{ $t('project.last_edit') }}:
-            <n-time :time="new Date()" format="yyyy-MM-dd hh:mm"></n-time>
+            创建时间:
+            <n-time v-if="cardData?.time" :time="new Date(cardData.time)" format="yyyy-MM-dd HH:mm"></n-time>
+            <n-text v-else depth="3">-</n-text>
           </n-text>
           <!-- 工具 -->
           <n-space>
@@ -74,7 +76,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, PropType, watch } from 'vue'
-import { renderIcon, renderLang } from '@/utils'
+import { renderIcon, renderLang, requireErrorImg, requireNoImage } from '@/utils'
 import { icon } from '@/plugins'
 import { MacOsControlBtn } from '@/components/Tips/MacOsControlBtn'
 import { Chartype } from '../../index.d'
@@ -104,9 +106,9 @@ watch(
   }
 )
 
-// 处理url获取
-const requireUrl = (name: string) => {
-  return new URL(`../../../../../assets/images/${name}`, import.meta.url).href
+const handleImageError = (event: Event) => {
+  const image = event.currentTarget as HTMLImageElement
+  if (image.src !== requireErrorImg()) image.src = requireErrorImg()
 }
 
 const fnBtnList = reactive([

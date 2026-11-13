@@ -2,15 +2,13 @@ import { PublicConfigClass } from '@/packages/public'
 import { CreateComponentType } from '@/packages/index.d'
 import { ImageCarouselConfig } from './index'
 import cloneDeep from 'lodash/cloneDeep'
-import logo from '@/assets/logo.png'
+import carouselOne from '@/assets/images/login/one.png'
+import carouselTwo from '@/assets/images/login/two.png'
+import carouselThree from '@/assets/images/login/three.png'
 
 export const option = {
   // 图片资源列表
-  dataset: [
-    'https://naive-ui.oss-cn-beijing.aliyuncs.com/carousel-img/carousel1.jpeg',
-    'https://naive-ui.oss-cn-beijing.aliyuncs.com/carousel-img/carousel2.jpeg',
-    'https://naive-ui.oss-cn-beijing.aliyuncs.com/carousel-img/carousel3.jpeg',
-  ],
+  dataset: [carouselOne, carouselTwo, carouselThree],
   // 自动播放
   autoplay: true,
   // 自动播放的间隔（豪秒）

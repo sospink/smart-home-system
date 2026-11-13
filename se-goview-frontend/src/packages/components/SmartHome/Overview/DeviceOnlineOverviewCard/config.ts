@@ -4,13 +4,13 @@ import { CreateComponentType } from '@/packages/index.d'
 import { DeviceOnlineOverviewCardConfig } from './index'
 
 export const option = {
-  title: '设备在线总览',
-  subtitle: '当前家庭设备运行概况',
+  title: '设备最近同步总览',
+  subtitle: '等待平台状态快照',
   dataset: [
-    { label: '在线设备', value: 28, unit: '台', tone: 'success' },
-    { label: '离线设备', value: 4, unit: '台', tone: 'warning' },
-    { label: '告警设备', value: 2, unit: '台', tone: 'danger' },
-    { label: '设备总数', value: 32, unit: '台', tone: 'info' }
+    { label: '可控硬件', value: 0, unit: '台', tone: 'success' },
+    { label: '只读实体', value: 0, unit: '条', tone: 'info' },
+    { label: '最近同步在线', value: 0, unit: '条', tone: 'success' },
+    { label: '设备记录', value: 0, unit: '条', tone: 'info' }
   ]
 }
 

@@ -10,14 +10,47 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const (
+	contextAuditSkipSuccessfulKey = "audit_skip_successful"
+	contextAuditStatusCodeKey     = "audit_status_code"
+	contextAuditDetailKey         = "audit_detail_override"
+	contextAuditTenantCodeKey     = "audit_tenant_code"
+)
+
+// SkipSuccessfulAudit 标记当前成功请求无需逐次写入审计，失败请求仍由中间件留痕。
+func SkipSuccessfulAudit(c *gin.Context) {
+	c.Set(contextAuditSkipSuccessfulKey, true)
+}
+
+// SetAuditResponse 设置协议内部的业务响应码和审计详情，适配 HTTP 200 包裹业务错误的接口。
+func SetAuditResponse(c *gin.Context, statusCode int, detail string) {
+	c.Set(contextAuditStatusCodeKey, statusCode)
+	if strings.TrimSpace(detail) != "" {
+		c.Set(contextAuditDetailKey, detail)
+	}
+}
+
+// SetAuditTenant 设置经过服务端验证的审计工作空间，供登录等鉴权前接口使用。
+func SetAuditTenant(c *gin.Context, tenantCode string) {
+	if normalizedTenantCode := strings.TrimSpace(tenantCode); normalizedTenantCode != "" {
+		c.Set(contextAuditTenantCodeKey, normalizedTenantCode)
+	}
+}
+
 // AuditMiddleware 负责在请求完成后记录关键操作的审计日志。
 func AuditMiddleware(auditService *service.AuditService) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 先放行请求，待业务处理完成后再记录最终状态码。
 		c.Next()
+		auditStatusCode := resolveAuditStatusCode(c)
+		if skipSuccessfulAudit, ok := c.Get(contextAuditSkipSuccessfulKey); ok {
+			if shouldSkip, ok := skipSuccessfulAudit.(bool); ok && shouldSkip && auditStatusCode >= 200 && auditStatusCode < 300 {
+				return
+			}
+		}
 
 		fullPath := c.FullPath()
-		if fullPath == "" || !strings.HasPrefix(fullPath, "/api/v1") {
+		if fullPath == "" || (!strings.HasPrefix(fullPath, "/api/v1") && !strings.HasPrefix(fullPath, "/api/goview")) {
 			return
 		}
 
@@ -27,11 +60,12 @@ func AuditMiddleware(auditService *service.AuditService) gin.HandlerFunc {
 		}
 
 		input := service.AuditLogInput{
+			TenantCode: resolveAuditTenantCode(c),
 			Action:     action,
 			Resource:   resource,
 			Method:     c.Request.Method,
 			Path:       fullPath,
-			StatusCode: c.Writer.Status(),
+			StatusCode: auditStatusCode,
 			ClientIP:   c.ClientIP(),
 			UserAgent:  c.Request.UserAgent(),
 			Detail:     buildAuditDetail(c),
@@ -52,6 +86,27 @@ func AuditMiddleware(auditService *service.AuditService) gin.HandlerFunc {
 	}
 }
 
+// resolveAuditTenantCode 仅读取服务端已验证的工作空间上下文，禁止信任客户端直接传入的租户头。
+func resolveAuditTenantCode(c *gin.Context) string {
+	if value, ok := c.Get(contextAuditTenantCodeKey); ok {
+		if tenantCode, ok := value.(string); ok {
+			return strings.TrimSpace(tenantCode)
+		}
+	}
+	return ""
+}
+
+// resolveAuditStatusCode 优先读取协议内部业务码，否则使用真实 HTTP 状态码。
+func resolveAuditStatusCode(c *gin.Context) int {
+	if override, ok := c.Get(contextAuditStatusCodeKey); ok {
+		if statusCode, ok := override.(int); ok && statusCode > 0 {
+			return statusCode
+		}
+	}
+
+	return c.Writer.Status()
+}
+
 // resolveAuditAction 负责根据请求方法和路由模板生成审计动作与资源类型。
 func resolveAuditAction(method string, path string) (string, string) {
 	switch {
@@ -59,10 +114,14 @@ func resolveAuditAction(method string, path string) (string, string) {
 		return "登录", "认证中心"
 	case path == "/api/v1/auth/refresh" && method == "POST":
 		return "刷新令牌", "认证中心"
+	case path == "/api/v1/auth/logout" && method == "POST":
+		return "退出登录", "认证中心"
 	case path == "/api/v1/users" && method == "GET":
 		return "查看用户列表", "用户管理"
 	case path == "/api/v1/users" && method == "POST":
 		return "创建用户", "用户管理"
+	case path == "/api/v1/users/import" && method == "POST":
+		return "批量导入开发者账号", "用户管理"
 	case path == "/api/v1/roles" && method == "GET":
 		return "查看角色列表", "角色权限管理"
 	case path == "/api/v1/roles" && method == "POST":
@@ -95,6 +154,18 @@ func resolveAuditAction(method string, path string) (string, string) {
 		return "远程控制设备", "设备管理"
 	case path == "/api/v1/devices/:id" && method == "DELETE":
 		return "删除设备", "设备管理"
+	case path == "/api/v1/scenes" && method == "GET":
+		return "查看场景列表", "场景管理"
+	case path == "/api/v1/scenes" && method == "POST":
+		return "创建场景", "场景管理"
+	case path == "/api/v1/scenes/:id" && method == "PUT":
+		return "保存场景", "场景管理"
+	case path == "/api/v1/scenes/:id" && method == "DELETE":
+		return "删除场景", "场景管理"
+	case path == "/api/v1/scenes/:id/execute" && method == "POST":
+		return "执行场景", "场景管理"
+	case path == "/api/v1/scenes/:id/executions" && method == "GET":
+		return "查看场景执行记录", "场景管理"
 	case path == "/api/v1/device-gateway/overview" && method == "GET":
 		return "查看设备接入网关", "设备接入网关"
 	case path == "/api/v1/device-gateway/:id" && method == "PUT":
@@ -175,12 +246,16 @@ func resolveAuditAction(method string, path string) (string, string) {
 		return "创建数据采集规则", "数据采集"
 	case path == "/api/v1/data/collection/rules/:id" && method == "PUT":
 		return "保存数据采集规则", "数据采集"
+	case path == "/api/v1/data/collection/rules/:id/run" && method == "POST":
+		return "立即执行数据采集", "数据采集"
 	case path == "/api/v1/data/collection/rules/:id" && method == "DELETE":
 		return "删除数据采集规则", "数据采集"
 	case path == "/api/v1/data/collection/logs" && method == "GET":
 		return "查看数据采集日志", "数据采集"
 	case path == "/api/v1/data/timeseries/overview" && method == "GET":
 		return "查看时序数据库总览", "时序数据库"
+	case path == "/api/v1/data/filter-options" && method == "GET":
+		return "查看数据筛选项", "数据查询"
 	case path == "/api/v1/data/query" && method == "GET":
 		return "执行数据查询", "数据查询"
 	case path == "/api/v1/data/analytics" && method == "GET":
@@ -243,6 +318,10 @@ func resolveAuditAction(method string, path string) (string, string) {
 		return "查看审计日志", "审计日志"
 	case path == "/api/v1/ws/device-status" && method == "GET":
 		return "连接设备状态通道", "设备实时状态"
+	case path == "/api/goview/datasources/catalog" && method == "GET":
+		return "查看GoView平台数据源目录", "智慧家居数字大屏"
+	case path == "/api/goview/datasources/query" && method == "POST":
+		return "查询GoView平台数据源", "智慧家居数字大屏"
 	default:
 		return "", ""
 	}
@@ -250,13 +329,13 @@ func resolveAuditAction(method string, path string) (string, string) {
 
 // buildAuditDetail 负责生成精简审计摘要，便于后续列表直接展示。
 func buildAuditDetail(c *gin.Context) string {
-	if override, ok := c.Get("audit_detail_override"); ok {
+	if override, ok := c.Get(contextAuditDetailKey); ok {
 		if detail, ok := override.(string); ok && strings.TrimSpace(detail) != "" {
 			return detail
 		}
 	}
 
-	workspaceCode := strings.TrimSpace(c.GetHeader("X-Workspace-ID"))
+	workspaceCode := resolveAuditTenantCode(c)
 	statusCode := c.Writer.Status()
 	if len(c.Errors) > 0 {
 		if workspaceCode != "" {

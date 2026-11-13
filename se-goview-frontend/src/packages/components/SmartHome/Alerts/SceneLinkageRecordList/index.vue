@@ -17,6 +17,7 @@
         <span>{{ item.trigger }}</span>
         <span :data-status="item.status">{{ item.status }}</span>
       </div>
+      <div v-if="state.dataset.length === 0" class="scene-list__empty">{{ state.subtitle || '当前没有场景执行记录' }}</div>
     </div>
   </div>
 </template>
@@ -43,15 +44,16 @@ const state = reactive({
 })
 
 const applyData = (payload: any) => {
+  const fallbackDataset = Array.isArray(props.chartConfig.option.dataset) ? props.chartConfig.option.dataset : []
   if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
     state.title = payload.title ?? props.chartConfig.option.title ?? ''
     state.subtitle = payload.subtitle ?? props.chartConfig.option.subtitle ?? ''
-    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : []
+    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : fallbackDataset
     return
   }
   state.title = props.chartConfig.option.title ?? ''
   state.subtitle = props.chartConfig.option.subtitle ?? ''
-  state.dataset = Array.isArray(payload) ? payload : []
+  state.dataset = Array.isArray(payload) ? payload : fallbackDataset
 }
 
 watch(
@@ -112,6 +114,15 @@ useChartDataFetch(props.chartConfig, useChartEditStore, (newData: any) => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.scene-list__empty {
+  display: flex;
+  min-height: 120px;
+  align-items: center;
+  justify-content: center;
+  color: rgba(194, 216, 255, 0.72);
+  font-size: 13px;
 }
 
 .scene-list__row {

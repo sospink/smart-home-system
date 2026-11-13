@@ -14,12 +14,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 // BaaSStorageService 负责对象存储管理页的文件服务。
 type BaaSStorageService struct {
 	db                      *gorm.DB
+	redis                   *redis.Client
 	minioClient             *minio.Client
 	objectStorageCapacityGB int
 }
@@ -27,11 +29,13 @@ type BaaSStorageService struct {
 // NewBaaSStorageService 负责创建对象存储服务。
 func NewBaaSStorageService(
 	db *gorm.DB,
+	redisClient *redis.Client,
 	minioClient *minio.Client,
 	objectStorageCapacityGB int,
 ) *BaaSStorageService {
 	return &BaaSStorageService{
 		db:                      db,
+		redis:                   redisClient,
 		minioClient:             minioClient,
 		objectStorageCapacityGB: objectStorageCapacityGB,
 	}
@@ -49,6 +53,7 @@ type BaaSObjectFileListQuery struct {
 // BaaSObjectFileItem 描述对象存储文件列表项。
 type BaaSObjectFileItem struct {
 	ID          uint   `json:"id"`
+	TenantCode  string `json:"tenant_code"`
 	BucketName  string `json:"bucket_name"`
 	FileName    string `json:"file_name"`
 	StoredName  string `json:"stored_name"`
@@ -73,9 +78,11 @@ type BaaSObjectFileListResult struct {
 
 // BaaSStorageSummary 描述对象存储统计信息。
 type BaaSStorageSummary struct {
-	FileCount               int64 `json:"file_count"`
-	UsedStorageBytes        int64 `json:"used_storage_bytes"`
-	ObjectStorageCapacityGB int   `json:"object_storage_capacity_gb"`
+	FileCount               int64  `json:"file_count"`
+	UsedStorageBytes        int64  `json:"used_storage_bytes"`
+	ObjectStorageCapacityGB int    `json:"object_storage_capacity_gb"`
+	StorageAvailable        bool   `json:"storage_available"`
+	StorageStatusMessage    string `json:"storage_status_message"`
 }
 
 // BaaSUploadObjectInput 描述对象存储上传入参。
@@ -93,8 +100,12 @@ func (s *BaaSStorageService) ListFiles(
 ) (*BaaSObjectFileListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
-	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSObjectFile{})
+	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSObjectFile{}).Where("tenant_code = ?", tenantCode)
 
 	keyword := strings.TrimSpace(query.Keyword)
 	if keyword != "" {
@@ -155,6 +166,11 @@ func (s *BaaSStorageService) UploadFile(
 	ctx context.Context,
 	input BaaSUploadObjectInput,
 ) (*BaaSObjectFileItem, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
 	if input.FileHeader == nil {
 		return nil, fmt.Errorf("上传文件不能为空")
 	}
@@ -181,7 +197,7 @@ func (s *BaaSStorageService) UploadFile(
 
 	ext := filepath.Ext(input.FileHeader.Filename)
 	storedName := fmt.Sprintf("%s%s", uuid.NewString(), ext)
-	objectKey := filepath.ToSlash(filepath.Join(time.Now().Format("20060102"), storedName))
+	objectKey := filepath.ToSlash(filepath.Join(tenantCode, time.Now().Format("20060102"), storedName))
 	contentType := strings.TrimSpace(input.FileHeader.Header.Get("Content-Type"))
 	if contentType == "" {
 		contentType = "application/octet-stream"
@@ -195,6 +211,7 @@ func (s *BaaSStorageService) UploadFile(
 	}
 
 	file := model.BaaSObjectFile{
+		TenantCode:  tenantCode,
 		BucketName:  bucketName,
 		FileName:    input.FileHeader.Filename,
 		StoredName:  storedName,
@@ -216,10 +233,18 @@ func (s *BaaSStorageService) UploadFile(
 
 // DeleteFile 负责删除对象存储文件及其元数据。
 func (s *BaaSStorageService) DeleteFile(ctx context.Context, fileID uint) error {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return err
+	}
+
 	var file model.BaaSObjectFile
-	if err := s.db.WithContext(ctx).First(&file, fileID).Error; err != nil {
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", fileID).
+		First(&file).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return fmt.Errorf("对象存储文件不存在")
+			return newAccessError("当前工作空间下未找到目标对象存储文件")
 		}
 		return fmt.Errorf("查询对象存储文件失败: %w", err)
 	}
@@ -229,8 +254,14 @@ func (s *BaaSStorageService) DeleteFile(ctx context.Context, fileID uint) error 
 		return fmt.Errorf("删除 MinIO 对象失败: %w", err)
 	}
 
-	if err := s.db.WithContext(ctx).Delete(&model.BaaSObjectFile{}, fileID).Error; err != nil {
-		return fmt.Errorf("删除对象存储元数据失败: %w", err)
+	result := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Delete(&model.BaaSObjectFile{}, fileID)
+	if result.Error != nil {
+		return fmt.Errorf("删除对象存储元数据失败: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return newAccessError("当前工作空间下未找到目标对象存储文件")
 	}
 
 	return nil
@@ -241,10 +272,18 @@ func (s *BaaSStorageService) OpenFileForDownload(
 	ctx context.Context,
 	fileID uint,
 ) (*BaaSObjectFileItem, io.ReadCloser, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	var file model.BaaSObjectFile
-	if err := s.db.WithContext(ctx).First(&file, fileID).Error; err != nil {
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", fileID).
+		First(&file).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return nil, nil, fmt.Errorf("对象存储文件不存在")
+			return nil, nil, newAccessError("当前工作空间下未找到目标对象存储文件")
 		}
 		return nil, nil, fmt.Errorf("查询对象存储文件失败: %w", err)
 	}
@@ -271,23 +310,49 @@ func (s *BaaSStorageService) OpenFileForDownload(
 
 // GetSummary 负责返回对象存储统计信息。
 func (s *BaaSStorageService) GetSummary(ctx context.Context) (*BaaSStorageSummary, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
 	var fileCount int64
-	if err := s.db.WithContext(ctx).Model(&model.BaaSObjectFile{}).Count(&fileCount).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&model.BaaSObjectFile{}).
+		Where("tenant_code = ?", tenantCode).
+		Count(&fileCount).Error; err != nil {
 		return nil, fmt.Errorf("统计对象存储文件总数失败: %w", err)
 	}
 
 	var usedStorageBytes int64
 	if err := s.db.WithContext(ctx).Model(&model.BaaSObjectFile{}).
+		Where("tenant_code = ?", tenantCode).
 		Select("COALESCE(SUM(size_bytes), 0)").
 		Scan(&usedStorageBytes).Error; err != nil {
 		return nil, fmt.Errorf("统计对象存储容量失败: %w", err)
 	}
 
+	storageAvailable, storageStatusMessage := s.inspectStorageStatus(ctx)
+
 	return &BaaSStorageSummary{
 		FileCount:               fileCount,
 		UsedStorageBytes:        usedStorageBytes,
 		ObjectStorageCapacityGB: s.objectStorageCapacityGB,
+		StorageAvailable:        storageAvailable,
+		StorageStatusMessage:    storageStatusMessage,
 	}, nil
+}
+
+// inspectStorageStatus 负责只读检查 MinIO 运行状态，异常时仍保留元数据查询能力。
+func (s *BaaSStorageService) inspectStorageStatus(ctx context.Context) (bool, string) {
+	if s.minioClient == nil {
+		return false, "对象存储客户端未配置"
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := storage.ValidateMinIOConnection(checkCtx, s.minioClient); err != nil {
+		return false, fmt.Sprintf("MinIO 连接检查失败：%v", err)
+	}
+	return true, "MinIO 连接正常"
 }
 
 func detectStorageCategory(fileName string, contentType string) string {
@@ -331,6 +396,7 @@ func normalizeMinIOObjectKey(bucketName string, storagePath string) string {
 func toBaaSObjectFileItem(file model.BaaSObjectFile) BaaSObjectFileItem {
 	return BaaSObjectFileItem{
 		ID:          file.ID,
+		TenantCode:  file.TenantCode,
 		BucketName:  file.BucketName,
 		FileName:    file.FileName,
 		StoredName:  file.StoredName,

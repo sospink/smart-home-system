@@ -8,6 +8,7 @@ import {
   RequestParamsObjType
 } from '@/enums/httpEnum'
 import type { RequestGlobalConfigType, RequestConfigType } from '@/store/modules/chartEditStore/chartEditStore.d'
+import { fetchRouteParamsLocation, isPreview } from '@/utils'
 
 export const get = <T = any>(url: string, params?: object) => {
   return axiosInstance<T>({
@@ -107,14 +108,159 @@ export const translateStr = (target: string | Record<any, any>) => {
   return target
 }
 
+type CustomizeHttpRuntime = {
+  projectId?: string
+  componentId?: string
+}
+
+type PlatformDataSourceCacheEntry = {
+  expiresAt: number
+  response: any
+}
+
+const platformDataSourceCache = new Map<string, PlatformDataSourceCacheEntry>()
+const platformDataSourcePending = new Map<string, Promise<any>>()
+const invalidProjectIds = new Set<string>()
+const expiredEditSessionProjectIds = new Set<string>()
+export const GOVIEW_PROJECT_INVALID_EVENT = 'goview-project-invalid'
+export const GOVIEW_PLATFORM_DATA_STATUS_EVENT = 'goview-platform-data-status'
+
+export class PlatformDataSourceSessionExpiredError extends Error {
+  readonly code = 'GOVIEW_EDIT_SESSION_EXPIRED'
+
+  constructor() {
+    super('编辑会话已失效，请从主平台重新进入设计器')
+    this.name = 'PlatformDataSourceSessionExpiredError'
+  }
+}
+
+export const isPlatformDataSourceSessionExpiredError = (error: unknown) => {
+  return error instanceof PlatformDataSourceSessionExpiredError
+}
+
+const platformPreviewCacheDuration: Record<string, number> = {
+  'devices-list': 900,
+  'devices-status-overview': 900,
+  'environment-trend': 900,
+  'energy-analytics': 900,
+  'alert-events': 900,
+  'scene-linkage': 900,
+  'data-analytics': 900,
+  'timeseries-query': 900,
+  'visualization-catalog': 900,
+  'collection-logs': 900
+}
+
+const platformEditCacheDuration: Record<string, number> = {
+  'devices-list': 14500,
+  'devices-status-overview': 9500,
+  'environment-trend': 14500,
+  'energy-analytics': 14500,
+  'alert-events': 14500,
+  'scene-linkage': 14500,
+  'data-analytics': 14500,
+  'timeseries-query': 14500,
+  'visualization-catalog': 59500,
+  'collection-logs': 14500
+}
+
+const isPlatformDataSourceEnabled = (targetParams: RequestConfigType) => {
+  return Boolean(targetParams.platformDataSource?.enabled && targetParams.platformDataSource?.sourceCode)
+}
+
+const platformDataSourceHttp = (targetParams: RequestConfigType, runtime?: CustomizeHttpRuntime) => {
+  const platformDataSource = targetParams.platformDataSource
+  if (!platformDataSource?.sourceCode) return
+
+  const projectId = runtime?.projectId || `${fetchRouteParamsLocation() || ''}`
+  if (invalidProjectIds.has(projectId)) {
+    return Promise.reject(new Error('大屏项目不存在或已被删除'))
+  }
+  const mode = isPreview() ? 'published' : 'edit'
+  if (mode === 'edit' && expiredEditSessionProjectIds.has(projectId)) {
+    return Promise.reject(new PlatformDataSourceSessionExpiredError())
+  }
+  const cacheKey = JSON.stringify({
+    projectId,
+    sourceCode: platformDataSource.sourceCode,
+    mode,
+    params: platformDataSource.params || {}
+  })
+  const cached = platformDataSourceCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now()) {
+    return Promise.resolve(cached.response)
+  }
+
+  const pending = platformDataSourcePending.get(cacheKey)
+  if (pending) return pending
+
+  // 同一项目内多个组件经常共享数据源，短时间合并请求可避免首屏和轮询阶段重复访问后端。
+  const request = axiosInstance({
+    url: 'datasources/query',
+    method: RequestHttpEnum.POST,
+    data: {
+      projectId,
+      componentId: runtime?.componentId || '',
+      sourceCode: platformDataSource.sourceCode,
+      mode,
+      params: platformDataSource.params || {}
+    },
+    headers: {
+      'Content-Type': ContentTypeEnum.JSON
+    }
+  }).then(res => {
+    if (typeof res?.code === 'number' && res.code !== 200) {
+      const message = res.message || '读取平台数据源失败'
+      if (mode === 'edit' && res.code === 401) {
+        // 编辑会话失效后暂停本页后续轮询，避免每个组件持续向后端发送无效请求。
+        expiredEditSessionProjectIds.add(projectId)
+        throw new PlatformDataSourceSessionExpiredError()
+      }
+      if (message.includes('GoView 项目不存在')) {
+        invalidProjectIds.add(projectId)
+        window.dispatchEvent(new CustomEvent(GOVIEW_PROJECT_INVALID_EVENT, {
+          detail: { projectId, message }
+        }))
+      }
+      throw new Error(message)
+    }
+    const dataset = res?.data && typeof res.data === 'object' && 'dataset' in res.data ? res.data.dataset : res?.data
+    return {
+      ...res,
+      data: dataset
+    }
+  }).then(res => {
+    const cacheDuration = mode === 'published'
+      ? platformPreviewCacheDuration[platformDataSource.sourceCode || ''] || 900
+      : platformEditCacheDuration[platformDataSource.sourceCode || ''] || 9500
+    platformDataSourceCache.set(cacheKey, {
+      expiresAt: Date.now() + cacheDuration,
+      response: res
+    })
+    return res
+  }).finally(() => {
+    platformDataSourcePending.delete(cacheKey)
+  })
+
+  platformDataSourcePending.set(cacheKey, request)
+  return request
+}
+
 /**
  * * 自定义请求
  * @param targetParams 当前组件参数
  * @param globalParams 全局参数
  */
-export const customizeHttp = (targetParams: RequestConfigType, globalParams: RequestGlobalConfigType) => {
+export const customizeHttp = (
+  targetParams: RequestConfigType,
+  globalParams: RequestGlobalConfigType,
+  runtime?: CustomizeHttpRuntime
+) => {
   if (!targetParams || !globalParams) {
     return
+  }
+  if (isPlatformDataSourceEnabled(targetParams)) {
+    return platformDataSourceHttp(targetParams, runtime)
   }
   // 全局
   const {

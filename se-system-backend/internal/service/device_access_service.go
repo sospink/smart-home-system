@@ -68,10 +68,18 @@ type DeviceAccessPolicyItem struct {
 
 // DeviceAccessPolicyListResult 描述设备访问策略分页结果。
 type DeviceAccessPolicyListResult struct {
-	Items    []DeviceAccessPolicyItem `json:"items"`
-	Total    int64                    `json:"total"`
-	Page     int                      `json:"page"`
-	PageSize int                      `json:"page_size"`
+	Items    []DeviceAccessPolicyItem  `json:"items"`
+	Total    int64                     `json:"total"`
+	Page     int                       `json:"page"`
+	PageSize int                       `json:"page_size"`
+	Summary  DeviceAccessPolicySummary `json:"summary"`
+}
+
+// DeviceAccessPolicySummary 描述当前筛选范围内的授权主体和唯一设备统计。
+type DeviceAccessPolicySummary struct {
+	UserPolicyCount    int `json:"user_policy_count"`
+	ProjectPolicyCount int `json:"project_policy_count"`
+	UniqueDeviceCount  int `json:"unique_device_count"`
 }
 
 // ListPolicies 负责按条件返回设备访问权限矩阵分页结果。
@@ -111,6 +119,10 @@ func (s *DeviceAccessService) ListPolicies(
 	if err := dbQuery.Count(&total).Error; err != nil {
 		return nil, fmt.Errorf("统计设备访问策略总数失败: %w", err)
 	}
+	summary, err := s.summarizePolicies(dbQuery)
+	if err != nil {
+		return nil, err
+	}
 
 	var policies []model.DeviceAccessPolicy
 	if err := dbQuery.
@@ -131,7 +143,37 @@ func (s *DeviceAccessService) ListPolicies(
 		Total:    total,
 		Page:     page,
 		PageSize: pageSize,
+		Summary:  summary,
 	}, nil
+}
+
+// summarizePolicies 负责基于当前筛选条件统计全量策略，避免前端用当前分页误算摘要。
+func (s *DeviceAccessService) summarizePolicies(dbQuery *gorm.DB) (DeviceAccessPolicySummary, error) {
+	var policies []struct {
+		TargetType string
+		DeviceIDs  string
+	}
+	if err := dbQuery.Session(&gorm.Session{}).
+		Select("target_type", "device_ids").
+		Find(&policies).Error; err != nil {
+		return DeviceAccessPolicySummary{}, fmt.Errorf("统计设备访问策略摘要失败: %w", err)
+	}
+
+	summary := DeviceAccessPolicySummary{}
+	deviceSet := make(map[uint]struct{})
+	for _, policy := range policies {
+		switch policy.TargetType {
+		case "user":
+			summary.UserPolicyCount++
+		case "project":
+			summary.ProjectPolicyCount++
+		}
+		for _, deviceID := range splitUintIDs(policy.DeviceIDs) {
+			deviceSet[deviceID] = struct{}{}
+		}
+	}
+	summary.UniqueDeviceCount = len(deviceSet)
+	return summary, nil
 }
 
 // CreatePolicy 负责创建新的设备访问策略。

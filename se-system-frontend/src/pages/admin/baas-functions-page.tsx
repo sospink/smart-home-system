@@ -15,15 +15,19 @@ import {
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from '@ant-design/pro-components'
 import Editor from '@monaco-editor/react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Alert, App, Button, Descriptions, Drawer, Empty, Form, Input, Space, Tag, Typography } from 'antd'
-import { useMemo, useState } from 'react'
+import { useMemo, useState, useSyncExternalStore } from 'react'
 
 import { HorizontalText } from '../../components/common/horizontal-text'
+import { StandardFilterCard } from '../../components/common/standard-filter-card'
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from '../../lib/platform-connectivity'
 import { hasPermission } from '../../lib/permissions'
 import { getRequestErrorDescription } from '../../lib/request'
 import {
@@ -207,6 +211,11 @@ export function BaaSFunctionsPage() {
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((state) => state.user)
   const canManageFunctions = hasPermission(currentUser, 'baas.manage')
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  )
   const [filters, setFilters] = useState(initialFilters)
   const [pagination, setPagination] = useState<PaginationState>({ current: 1, pageSize: 8 })
   const [drawerVisible, setDrawerVisible] = useState(false)
@@ -229,6 +238,7 @@ export function BaaSFunctionsPage() {
         status: filters.status,
         triggerType: filters.triggerType,
       }),
+    enabled: connectivity.browserOnline && connectivity.backendReachable,
   })
 
   const createMutation = useMutation({
@@ -293,8 +303,20 @@ export function BaaSFunctionsPage() {
     },
   })
 
-  const summary = functionsQuery.data?.summary
-  const functionItems = functionsQuery.data?.items ?? []
+  const functionsUnavailable =
+    !connectivity.browserOnline ||
+    !connectivity.backendReachable ||
+    functionsQuery.isError
+  const summary = functionsUnavailable ? undefined : functionsQuery.data?.summary
+  const functionItems = useMemo(
+    () => (functionsUnavailable ? [] : functionsQuery.data?.items ?? []),
+    [functionsQuery.data?.items, functionsUnavailable],
+  )
+  const functionWriteActionsDisabled =
+    !canManageFunctions ||
+    functionsUnavailable ||
+    functionsQuery.isLoading ||
+    !functionsQuery.data
 
   const selectedFunction = useMemo(() => {
     const current = functionItems.find((item) => item.id === selectedFunctionId) ?? functionItems[0]
@@ -374,13 +396,16 @@ export function BaaSFunctionsPage() {
   }
 
   const handleRun = async (record: BaaSFunctionItem) => {
+    let normalizedPayload: string
     try {
-      const normalizedPayload = JSON.stringify(JSON.parse(runPayload), null, 2)
-      setRunPayload(normalizedPayload)
-      await runMutation.mutateAsync({ functionId: record.id, payloadJson: normalizedPayload })
+      normalizedPayload = JSON.stringify(JSON.parse(runPayload), null, 2)
     } catch {
       message.error('执行上下文必须是合法 JSON，请先修正后再执行')
+      return
     }
+
+    setRunPayload(normalizedPayload)
+    await runMutation.mutateAsync({ functionId: record.id, payloadJson: normalizedPayload }).catch(() => undefined)
   }
 
   const showDeleteConfirm = (record: BaaSFunctionItem) => {
@@ -432,14 +457,14 @@ export function BaaSFunctionsPage() {
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       <div className="table-summary">
-        <StatisticCard statistic={{ title: '函数总数', value: summary?.total_count ?? 0, suffix: '个' }} />
-        <StatisticCard statistic={{ title: '启用函数', value: summary?.active_count ?? 0, suffix: '个' }} />
-        <StatisticCard statistic={{ title: 'Node.js', value: summary?.node_function_count ?? 0, suffix: '个' }} />
+        <StatisticCard statistic={{ title: '函数总数', value: summary?.total_count ?? '-', suffix: '个' }} />
+        <StatisticCard statistic={{ title: '启用函数', value: summary?.active_count ?? '-', suffix: '个' }} />
+        <StatisticCard statistic={{ title: 'Node.js', value: summary?.node_function_count ?? '-', suffix: '个' }} />
         <StatisticCard
           statistic={{
             title: '最大超时上限',
-            value: summary?.max_timeout_seconds ?? 0,
-            suffix: '秒',
+            value: summary?.max_timeout_seconds ?? '-',
+            suffix: summary ? '秒' : undefined,
           }}
         />
       </div>
@@ -449,6 +474,8 @@ export function BaaSFunctionsPage() {
           <Tag>{currentUser?.workspace_name ?? '未选择工作空间'}</Tag>
           {currentUser?.tenant_code ? <Tag color="blue">租户：{currentUser.tenant_code}</Tag> : null}
           {!canManageFunctions ? <Tag color="warning">当前账号仅可查看，不可管理云函数</Tag> : null}
+          <Tag color="green">执行超时上限 60 秒</Tag>
+          <Tag color="purple">源码危险能力已拦截</Tag>
         </Space>
       </ProCard>
 
@@ -458,14 +485,14 @@ export function BaaSFunctionsPage() {
           type="error"
           message="云函数列表加载失败"
           description={getRequestErrorDescription(functionsQuery.error, '当前无法获取云函数列表，请稍后重试。')}
+          action={<Button onClick={() => void functionsQuery.refetch()}>重新加载</Button>}
         />
       ) : null}
 
       <div className="baas-functions-layout">
         <div className="baas-functions-layout__main">
-          <QueryFilter
-            defaultCollapsed={false}
-            submitter={{ searchConfig: { submitText: '函数筛选', resetText: '重置条件' } }}
+          <StandardFilterCard
+            title="函数筛选"
             onReset={async () => {
               setFilters(initialFilters)
               setPagination((current) => ({ ...current, current: 1 }))
@@ -499,12 +526,12 @@ export function BaaSFunctionsPage() {
                 'device-event': '设备事件',
               }}
             />
-          </QueryFilter>
+          </StandardFilterCard>
 
           <ProCard
             title="云函数列表"
             extra={
-              <Button type="primary" icon={<PlusOutlined />} disabled={!canManageFunctions} onClick={openCreateDrawer}>
+              <Button type="primary" icon={<PlusOutlined />} disabled={functionWriteActionsDisabled} onClick={openCreateDrawer}>
                 新建云函数
               </Button>
             }
@@ -516,12 +543,16 @@ export function BaaSFunctionsPage() {
               dataSource={functionItems}
               loading={functionsQuery.isLoading}
               locale={{
-                emptyText: functionsQuery.isLoading ? '云函数加载中' : <Empty description="当前工作空间下暂无云函数" />,
+                emptyText: functionsUnavailable
+                    ? <Empty description="平台服务暂不可达，正在等待自动恢复" />
+                    : functionsQuery.isLoading
+                      ? '云函数加载中'
+                    : <Empty description="当前工作空间下暂无云函数" />,
               }}
               pagination={{
                 current: pagination.current,
                 pageSize: pagination.pageSize,
-                total: functionsQuery.data?.total ?? 0,
+                total: functionsUnavailable ? 0 : functionsQuery.data?.total ?? 0,
                 position: ['bottomRight'],
                 onChange: (page, pageSize) => setPagination({ current: page, pageSize }),
               }}
@@ -530,11 +561,11 @@ export function BaaSFunctionsPage() {
                 {
                   title: '函数编码',
                   dataIndex: 'function_code',
-                  width: 180,
+                  width: 220,
                   fixed: 'left',
                   render: (_, record) => (
                     <Button type="link" style={{ paddingInline: 0 }} onClick={() => setSelectedFunctionId(record.id)}>
-                      <HorizontalText value={record.function_code} maxWidth={160} strong />
+                      <HorizontalText value={record.function_code} maxWidth={200} strong />
                     </Button>
                   ),
                 },
@@ -626,14 +657,14 @@ export function BaaSFunctionsPage() {
                       }}>
                         源码预览
                       </Button>
-                      <Button type="link" icon={<EditOutlined />} disabled={!canManageFunctions} onClick={() => openEditDrawer(record)}>
+                      <Button type="link" icon={<EditOutlined />} disabled={functionWriteActionsDisabled} onClick={() => openEditDrawer(record)}>
                         编辑
                       </Button>
                       <Button
                         type="link"
                         icon={<PlayCircleOutlined />}
                         loading={runMutation.isPending && selectedFunctionId === record.id}
-                        disabled={!canManageFunctions}
+                        disabled={functionWriteActionsDisabled}
                         onClick={() => void handleRun(record)}
                       >
                         立即执行
@@ -642,7 +673,7 @@ export function BaaSFunctionsPage() {
                         type="link"
                         icon={<DeleteOutlined />}
                         danger
-                        disabled={!canManageFunctions}
+                        disabled={functionWriteActionsDisabled}
                         onClick={() => showDeleteConfirm(record)}
                       >
                         删除
@@ -664,7 +695,7 @@ export function BaaSFunctionsPage() {
                 <Button icon={<CodeOutlined />} onClick={() => setSourcePreviewVisible(true)}>
                   源码预览
                 </Button>
-                <Button disabled={!canManageFunctions} icon={<EditOutlined />} onClick={() => openEditDrawer(selectedFunction)}>
+                <Button disabled={functionWriteActionsDisabled} icon={<EditOutlined />} onClick={() => openEditDrawer(selectedFunction)}>
                   编辑源码
                 </Button>
               </Space>
@@ -698,7 +729,7 @@ export function BaaSFunctionsPage() {
               <ProCard title="执行上下文 JSON" size="small">
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
                   <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-                    可模拟 HTTP 请求体、定时任务上下文或设备事件上下文。点击模板快捷填充后，可继续补充业务字段。
+                    可填写 HTTP 请求体、定时任务上下文或设备事件上下文。点击模板快捷填充后，可继续补充业务字段。
                   </Typography.Paragraph>
                   <div className="baas-function-run-actions">
                     <Space size={8} wrap>
@@ -723,7 +754,7 @@ export function BaaSFunctionsPage() {
                         type="primary"
                         icon={<PlayCircleOutlined />}
                         loading={runMutation.isPending}
-                        disabled={!canManageFunctions}
+                        disabled={functionWriteActionsDisabled}
                         onClick={() => void handleRun(selectedFunction)}
                       >
                         立即执行
@@ -773,7 +804,7 @@ export function BaaSFunctionsPage() {
         title={selectedFunction ? `源码预览｜${selectedFunction.name}` : '源码预览'}
         open={sourcePreviewVisible}
         width={880}
-        destroyOnClose
+        destroyOnHidden
         onClose={() => setSourcePreviewVisible(false)}
         extra={
           selectedFunction ? (
@@ -781,7 +812,7 @@ export function BaaSFunctionsPage() {
               <Button onClick={() => setSourcePreviewVisible(false)}>关闭</Button>
               <Button
                 type="primary"
-                disabled={!canManageFunctions}
+                disabled={functionWriteActionsDisabled}
                 icon={<EditOutlined />}
                 onClick={() => {
                   setSourcePreviewVisible(false)
@@ -822,7 +853,7 @@ export function BaaSFunctionsPage() {
 
       <DrawerForm<BaaSFunctionPayload>
         title={editingFunction ? '编辑云函数' : '新建云函数'}
-        open={drawerVisible}
+        open={canManageFunctions && drawerVisible}
         width={960}
         form={form}
         submitter={{
@@ -837,17 +868,22 @@ export function BaaSFunctionsPage() {
             },
           },
           submitButtonProps: {
+            disabled: functionWriteActionsDisabled,
             loading: createMutation.isPending || updateMutation.isPending,
           },
         }}
         drawerProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onClose: () => {
             setDrawerVisible(false)
             setEditingFunction(null)
           },
         }}
         onFinish={async (values) => {
+          if (functionWriteActionsDisabled) {
+            message.warning('平台服务暂不可达，当前无法保存云函数')
+            return false
+          }
           const payload: BaaSFunctionPayload = {
             name: values.name,
             function_code: values.function_code,

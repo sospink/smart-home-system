@@ -69,8 +69,7 @@ import { useChartEditStore } from '@/store/modules/chartEditStore/chartEditStore
 import { EditCanvasTypeEnum } from '@/store/modules/chartEditStore/chartEditStore.d'
 import {
   fetchRouteParamsLocation,
-  fetchPathByName,
-  routerTurnByPath,
+  routerTurnByName,
   setSessionStorage,
   getLocalStorage
 } from '@/utils'
@@ -148,11 +147,9 @@ const editHandle = () => {
   chartEditStore.setEditCanvas(EditCanvasTypeEnum.IS_CODE_EDIT, true)
   setTimeout(() => {
     // 获取id路径
-    const path = fetchPathByName(EditEnum.CHART_EDIT_NAME, 'href')
-    if (!path) return
     const id = fetchRouteParamsLocation()
     updateToSession(id)
-    routerTurnByPath(path, [id], undefined, true)
+    routerTurnByName(EditEnum.CHART_EDIT_NAME, false, true, { id })
   }, 2000)
 }
 

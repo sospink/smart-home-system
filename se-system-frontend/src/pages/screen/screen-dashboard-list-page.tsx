@@ -1,10 +1,16 @@
-import { DeleteOutlined, EyeOutlined, PlusOutlined, SettingOutlined } from "@ant-design/icons";
-import { ModalForm, PageContainer, ProFormText, ProFormTextArea, ProTable, type ActionType, type ProColumns } from "@ant-design/pro-components";
-import { Alert, App, Button, Popconfirm, Space, Tag, Typography } from "antd";
-import { useMemo, useRef, useState } from "react";
+import { DeleteOutlined, EyeOutlined, PlusOutlined, ReloadOutlined, SettingOutlined } from "@ant-design/icons";
+import { ModalForm, ProFormRadio, ProFormText, ProFormTextArea, ProTable, type ActionType, type ProColumns } from "@ant-design/pro-components";
+import { Alert, App, Button, Empty, Popconfirm, Space, Tag, Typography } from "antd";
+import { useRef, useState, useSyncExternalStore } from "react";
 
 import { goviewRequest, type GoviewResponse } from "../../lib/goview-request";
+import { chooseExternalNavigation } from "../../lib/external-navigation";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { getRequestErrorDescription } from "../../lib/request";
+import { resolveConfiguredBaseUrl, resolveSiblingServiceBaseUrl } from "../../lib/subsystem-url";
 
 interface GoviewProjectItem {
   id: string;
@@ -14,8 +20,7 @@ interface GoviewProjectItem {
   remarks?: string;
   createUserId: number;
   createTime: string;
-  hasContent?: boolean;
-  detailStatus?: "ready" | "empty" | "error";
+  hasContent: boolean;
 }
 
 interface GoviewProjectListData {
@@ -35,11 +40,42 @@ interface GoviewSSOTicketData {
 interface GoviewCreateProjectValues {
   projectName: string;
   remarks?: string;
+  templateCode: string;
 }
 
-const GOVIEW_URL = (import.meta.env.VITE_GOVIEW_URL ?? "http://localhost:3001").replace(/\/$/, "");
-const GOVIEW_FORMAL_COMPONENTS = ["房间状态舱", "设备在线率胶囊矩阵", "场景联动时间轴", "安防告警脉冲面板", "环境趋势图", "设备分布/排行图"] as const;
-const GOVIEW_DEMO_FLOW = ["新建大屏", "进入设计器", "拖入正式演示组件", "保存并发布", "返回主平台预览"] as const;
+const GOVIEW_URL = resolveConfiguredBaseUrl(
+  import.meta.env.VITE_GOVIEW_URL,
+  resolveSiblingServiceBaseUrl(import.meta.env.DEV ? 3001 : 18081),
+);
+const GOVIEW_SCREEN_TEMPLATES = [
+  {
+    label: "全屋运行总览",
+    value: "whole-home-overview",
+  },
+  {
+    label: "环境与能耗看板",
+    value: "environment-energy",
+  },
+  {
+    label: "安防与场景联动",
+    value: "security-scene",
+  },
+] as const;
+
+function formatDateTime(value?: string) {
+  if (!value) {
+    return "-";
+  }
+
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour12: false,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
 
 function buildGoviewRedirectURL(ticket: string, redirect: string) {
   const search = new URLSearchParams({
@@ -60,85 +96,83 @@ function buildGoviewPreviewPath(projectID: string) {
 
 // 合同第35/36/37/38条：主平台仅保留 GoView 项目入口与新标签页跳转，设计器和展示页由 GoView 子系统承接。
 export function ScreenDashboardListPage() {
-  const { message } = App.useApp();
+  const { message, modal } = App.useApp();
   const actionRef = useRef<ActionType | null>(null);
-  const [createVisible, setCreateVisible] = useState(false);
+  const [createRecoveryAt, setCreateRecoveryAt] = useState<number | null | undefined>();
+  const [listError, setListError] = useState("");
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
+  const createVisible = platformReachable && createRecoveryAt !== undefined
+    && createRecoveryAt === connectivity.lastRecoveredAt;
 
-  const columns = useMemo<ProColumns<GoviewProjectItem>[]>(
-    () => [
-      {
-        title: "项目名称",
-        dataIndex: "projectName",
-        width: 280,
-        ellipsis: true,
-        render: (_, record) => (
-          <Space direction="vertical" size={2}>
-            <Typography.Text strong ellipsis>
-              {record.projectName}
-            </Typography.Text>
-            <Typography.Text type="secondary" ellipsis>
-              项目 ID：{record.id}
-            </Typography.Text>
-          </Space>
-        ),
-      },
-      {
-        title: "发布状态",
-        dataIndex: "state",
-        width: 120,
-        render: (_, record) =>
-          record.state === 1 ? <Tag color="success">已发布</Tag> : <Tag color="default">未发布</Tag>,
-      },
-      {
-        title: "画布状态",
-        dataIndex: "hasContent",
-        width: 140,
-        render: (_, record) => {
-          if (record.detailStatus === "error") {
-            return <Tag color="warning">待复核</Tag>;
-          }
-
-          return record.hasContent ? <Tag color="processing">已配置画布</Tag> : <Tag color="default">空画布</Tag>;
-        },
-      },
-      {
-        title: "项目备注",
-        dataIndex: "remarks",
-        width: 260,
-        ellipsis: true,
-        render: (_, record) => (
-          <Typography.Text ellipsis={{ tooltip: record.remarks || "未填写项目备注" }}>
-            {record.remarks || "未填写项目备注"}
-          </Typography.Text>
-        ),
-      },
-      {
-        title: "创建时间",
-        dataIndex: "createTime",
-        width: 220,
-        search: false,
-      },
-      {
-        title: "操作",
-        key: "option",
-        width: 220,
-        fixed: "right",
-        search: false,
-        render: (_, record) => [
-          <Button key="design" type="link" icon={<SettingOutlined />} onClick={() => void openGoviewTab(buildGoviewDesignerPath(record.id))}>
+  const columns: ProColumns<GoviewProjectItem>[] = [
+    {
+      title: "项目名称",
+      dataIndex: "projectName",
+      width: 280,
+      ellipsis: true,
+      render: (_, record) => (
+        <Typography.Text strong ellipsis={{ tooltip: record.projectName }}>
+          {record.projectName}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: "发布状态",
+      dataIndex: "state",
+      width: 120,
+      render: (_, record) =>
+        record.state === 1 ? <Tag color="success">已发布</Tag> : <Tag color="default">未发布</Tag>,
+    },
+    {
+      title: "画布状态",
+      dataIndex: "hasContent",
+      width: 140,
+      render: (_, record) =>
+        record.hasContent ? <Tag color="processing">已配置画布</Tag> : <Tag color="default">空画布</Tag>,
+    },
+    {
+      title: "项目备注",
+      dataIndex: "remarks",
+      width: 260,
+      ellipsis: true,
+      render: (_, record) => (
+        <Typography.Text ellipsis={{ tooltip: record.remarks || "未填写项目备注" }}>
+          {record.remarks || "未填写项目备注"}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: "创建时间",
+      dataIndex: "createTime",
+      width: 220,
+      search: false,
+      render: (_, record) => formatDateTime(record.createTime),
+    },
+    {
+      title: "操作",
+      key: "option",
+      width: 260,
+      fixed: "right",
+      search: false,
+      render: (_, record) => (
+        <Space size={0} wrap={false}>
+          <Button type="link" icon={<SettingOutlined />} onClick={() => void openGoviewTab(buildGoviewDesignerPath(record.id))}>
             设计
-          </Button>,
+          </Button>
           <Button
-            key="preview"
             type="link"
             icon={<EyeOutlined />}
             disabled={record.state !== 1 || record.hasContent !== true}
             onClick={() => void openPreview(record)}
           >
             预览
-          </Button>,
+          </Button>
           <Popconfirm
-            key="delete"
             title="确认删除该大屏项目吗？"
             okText="删除"
             cancelText="取消"
@@ -147,14 +181,17 @@ export function ScreenDashboardListPage() {
             <Button type="link" danger icon={<DeleteOutlined />}>
               删除
             </Button>
-          </Popconfirm>,
-        ],
-      },
-    ],
-    [],
-  );
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
 
   async function fetchSSOTicket() {
+    if (!platformReachable) {
+      throw new Error("平台服务暂不可达，当前无法打开大屏子系统");
+    }
+
     const response = await goviewRequest.post<GoviewResponse<GoviewSSOTicketData>>("/sys/sso-ticket");
     if (response.data.code !== 200) {
       throw new Error(response.data.message || "获取 GoView 单点登录票据失败");
@@ -164,18 +201,11 @@ export function ScreenDashboardListPage() {
   }
 
   async function openGoviewTab(redirect: string) {
-    const nextTab = window.open("", "_blank");
-    if (!nextTab) {
-      message.warning("浏览器阻止了新标签页打开，请允许弹窗后重试");
-      return;
-    }
-
     try {
       const ticket = await fetchSSOTicket();
-      nextTab.location.href = buildGoviewRedirectURL(ticket, redirect);
-      nextTab.focus();
+      const redirectURL = buildGoviewRedirectURL(ticket, redirect);
+      chooseExternalNavigation(modal, redirectURL, "GoView");
     } catch (error) {
-      nextTab.close();
       message.error(getRequestErrorDescription(error, "打开 GoView 页面失败"));
     }
   }
@@ -189,31 +219,6 @@ export function ScreenDashboardListPage() {
     }
 
     return response.data.data;
-  }
-
-  async function enrichProjectsWithCanvasStatus(projects: GoviewProjectItem[]) {
-    const detailResults = await Promise.allSettled(
-      projects.map(async (project) => {
-        const detail = await fetchProjectDetail(project.id);
-        return {
-          ...project,
-          hasContent: Boolean(detail.content?.trim()),
-          detailStatus: Boolean(detail.content?.trim()) ? ("ready" as const) : ("empty" as const),
-        };
-      }),
-    );
-
-    return detailResults.map((result, index) => {
-      if (result.status === "fulfilled") {
-        return result.value;
-      }
-
-      return {
-        ...projects[index],
-        hasContent: false,
-        detailStatus: "error" as const,
-      };
-    });
   }
 
   async function openPreview(record: GoviewProjectItem) {
@@ -239,6 +244,11 @@ export function ScreenDashboardListPage() {
   }
 
   async function handleDelete(projectID: string) {
+    if (!platformReachable) {
+      message.warning("平台服务暂不可达，当前无法删除大屏项目");
+      return;
+    }
+
     try {
       const response = await goviewRequest.delete<GoviewResponse<GoviewProjectItem>>("/project/delete", {
         params: { ids: projectID },
@@ -256,9 +266,8 @@ export function ScreenDashboardListPage() {
   }
 
   async function handleCreate(values: GoviewCreateProjectValues) {
-    const nextTab = window.open("", "_blank");
-    if (!nextTab) {
-      message.warning("浏览器阻止了新标签页打开，请允许弹窗后重试");
+    if (!platformReachable) {
+      message.warning("平台服务暂不可达，当前无法创建大屏项目");
       return false;
     }
 
@@ -267,108 +276,119 @@ export function ScreenDashboardListPage() {
         projectName: values.projectName,
         remarks: values.remarks,
         indexImage: "",
+        templateCode: values.templateCode,
       });
       if (createResponse.data.code !== 200) {
-        nextTab.close();
         message.error(createResponse.data.message || "创建 GoView 项目失败");
         return false;
       }
 
       const ticket = await fetchSSOTicket();
-      nextTab.location.href = buildGoviewRedirectURL(ticket, buildGoviewDesignerPath(createResponse.data.data.id));
-      nextTab.focus();
+      const redirectURL = buildGoviewRedirectURL(ticket, buildGoviewDesignerPath(createResponse.data.data.id));
+      chooseExternalNavigation(modal, redirectURL, "GoView 设计器");
 
       message.success("创建 GoView 项目成功，已为你打开设计器");
-      setCreateVisible(false);
+      setCreateRecoveryAt(undefined);
       actionRef.current?.reload();
       return true;
     } catch (error) {
-      nextTab.close();
       message.error(getRequestErrorDescription(error, "创建 GoView 项目失败"));
       return false;
     }
   }
 
   return (
-    <PageContainer
-      header={{
-        title: "智慧家居数字大屏",
-        subTitle: "当前主平台保留 GoView 项目入口，并支持新标签页打开独立设计器与预览页。",
-        tags: [<Tag key="goview" color="processing">GoView 子系统</Tag>],
-      }}
-    >
-      <Alert
-        showIcon
-        type="info"
-        message="大屏交付收口中"
-        description={(
-          <Space direction="vertical" size={4}>
-            <Typography.Text>
-              推荐正式演示路径：{GOVIEW_DEMO_FLOW.join(" → ")}
-            </Typography.Text>
-            <Typography.Text>
-              正式演示组件集：{GOVIEW_FORMAL_COMPONENTS.join("、")}
-            </Typography.Text>
-          </Space>
-        )}
-        style={{ marginBottom: 16 }}
-      />
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      {platformReachable && listError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="大屏项目列表加载失败"
+          description={listError}
+          action={(
+            <Button
+              icon={<ReloadOutlined />}
+              onClick={() => actionRef.current?.reload()}
+            >
+              重新加载
+            </Button>
+          )}
+        />
+      ) : null}
+      {platformReachable ? (
+        <ProTable<GoviewProjectItem>
+          actionRef={actionRef}
+          rowKey="id"
+          columns={columns}
+          scroll={{ x: 1180 }}
+          search={false}
+          locale={{
+            emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前账号暂无大屏项目" />,
+          }}
+          pagination={{
+            pageSize: 10,
+            showSizeChanger: true,
+          }}
+          toolBarRender={() => [
+            <Button
+              key="create"
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => setCreateRecoveryAt(connectivity.lastRecoveredAt)}
+            >
+              新建大屏
+            </Button>,
+          ]}
+          request={async (params) => {
+            try {
+              const response = await goviewRequest.get<GoviewResponse<GoviewProjectListData>>("/project/list", {
+                params: {
+                  page: params.current,
+                  pageSize: params.pageSize,
+                },
+              });
 
-      <ProTable<GoviewProjectItem>
-        actionRef={actionRef}
-        rowKey="id"
-        columns={columns}
-        scroll={{ x: 1180 }}
-        search={false}
-        pagination={{
-          pageSize: 10,
-          showSizeChanger: true,
-        }}
-        toolBarRender={() => [
-          <Button key="create" type="primary" icon={<PlusOutlined />} onClick={() => setCreateVisible(true)}>
-            新建大屏
-          </Button>,
-        ]}
-        request={async (params) => {
-          try {
-            const response = await goviewRequest.get<GoviewResponse<GoviewProjectListData>>("/project/list", {
-              params: {
-                page: params.current,
-                pageSize: params.pageSize,
-              },
-            });
+              if (response.data.code !== 200) {
+                const errorMessage = response.data.message || "查询 GoView 项目列表失败";
+                setListError(errorMessage);
+                return {
+                  data: [],
+                  success: false,
+                  total: 0,
+                };
+              }
 
-            if (response.data.code !== 200) {
-              message.error(response.data.message || "查询 GoView 项目列表失败");
+              setListError("");
+              return {
+                data: response.data.data.list,
+                success: true,
+                total: response.data.data.total,
+              };
+            } catch (error) {
+              setListError(getRequestErrorDescription(error, "查询 GoView 项目列表失败"));
               return {
                 data: [],
                 success: false,
                 total: 0,
               };
             }
-
-            return {
-              data: await enrichProjectsWithCanvasStatus(response.data.data.list),
-              success: true,
-              total: response.data.data.total,
-            };
-          } catch (error) {
-            message.error(getRequestErrorDescription(error, "查询 GoView 项目列表失败"));
-            return {
-              data: [],
-              success: false,
-              total: 0,
-            };
-          }
-        }}
-      />
+          }}
+        />
+      ) : (
+        <Empty
+          image={Empty.PRESENTED_IMAGE_SIMPLE}
+          description="平台服务恢复后将自动重新加载大屏项目"
+        />
+      )}
 
       <ModalForm<GoviewCreateProjectValues>
         title="新建大屏"
         open={createVisible}
+        initialValues={{ templateCode: GOVIEW_SCREEN_TEMPLATES[0].value }}
         modalProps={{
-          destroyOnClose: true,
-          onCancel: () => setCreateVisible(false),
+          destroyOnHidden: true,
+          onCancel: () => setCreateRecoveryAt(undefined),
+          okButtonProps: { disabled: !platformReachable },
         }}
         onFinish={handleCreate}
       >
@@ -378,6 +398,15 @@ export function ScreenDashboardListPage() {
           rules={[{ required: true, message: "请输入项目名称" }]}
           placeholder="请输入 GoView 大屏项目名称"
         />
+        <ProFormRadio.Group
+          name="templateCode"
+          label="预设布局模板"
+          rules={[{ required: true, message: "请选择预设布局模板" }]}
+          options={GOVIEW_SCREEN_TEMPLATES.map((template) => ({
+            label: template.label,
+            value: template.value,
+          }))}
+        />
         <ProFormTextArea
           name="remarks"
           label="项目备注"
@@ -385,6 +414,6 @@ export function ScreenDashboardListPage() {
           placeholder="请输入大屏备注，便于后续区分项目用途"
         />
       </ModalForm>
-    </PageContainer>
+    </Space>
   );
 }

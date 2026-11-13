@@ -57,8 +57,7 @@ import { changeProjectReleaseApi } from '@/api/path'
 import {
   previewPath,
   renderIcon,
-  fetchPathByName,
-  routerTurnByPath,
+  routerTurnByName,
   setSessionStorage,
   getSessionStorage,
   httpErrorHandle,
@@ -89,8 +88,6 @@ const closeHandle = () => {
 
 // 预览
 const previewHandle = () => {
-  const path = fetchPathByName(PreviewEnum.CHART_PREVIEW_NAME, 'href')
-  if (!path) return
   const { id } = routerParamsInfo.params
   // id 标识
   const previewId = typeof id === 'string' ? id : id[0]
@@ -117,7 +114,9 @@ const previewHandle = () => {
     setSessionStorage(StorageEnum.GO_CHART_STORAGE_LIST, [{ id: previewId, ...storageInfo }])
   }
   // 跳转
-  routerTurnByPath(path, [previewId], undefined, true)
+  routerTurnByName(PreviewEnum.CHART_PREVIEW_NAME, false, true, {
+    id: previewId
+  })
 }
 
 // 模态弹窗

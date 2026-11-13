@@ -39,15 +39,16 @@ const state = reactive({
 })
 
 const applyData = (payload: any) => {
+  const fallbackDataset = Array.isArray(props.chartConfig.option.dataset) ? props.chartConfig.option.dataset : []
   if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
     state.title = payload.title ?? props.chartConfig.option.title ?? ''
     state.subtitle = payload.subtitle ?? props.chartConfig.option.subtitle ?? ''
-    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : []
+    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : fallbackDataset
     return
   }
   state.title = props.chartConfig.option.title ?? ''
   state.subtitle = props.chartConfig.option.subtitle ?? ''
-  state.dataset = Array.isArray(payload) ? payload : []
+  state.dataset = Array.isArray(payload) ? payload : fallbackDataset
 }
 
 watch(

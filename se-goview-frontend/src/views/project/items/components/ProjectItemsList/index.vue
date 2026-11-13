@@ -1,19 +1,31 @@
 <template>
   <div class="go-items-list">
     <!-- 加载 -->
-    <div v-show="loading">
+    <div v-if="loading" class="list-state">
       <go-loading></go-loading>
     </div>
+    <n-result
+      v-else-if="errorMessage"
+      class="list-state"
+      status="error"
+      title="项目列表加载失败"
+      :description="errorMessage"
+    >
+      <template #footer>
+        <n-button type="primary" @click="fetchList">重新加载</n-button>
+      </template>
+    </n-result>
+    <n-empty v-else-if="list.length === 0" class="list-state" description="暂无大屏项目" />
     <!-- 列表 -->
-    <div v-show="!loading">
+    <div v-else>
       <n-grid :x-gap="20" :y-gap="20" cols="2 s:2 m:3 l:4 xl:4 xxl:4" responsive="screen">
-        <n-grid-item v-for="(item, index) in list" :key="item.id">
+        <n-grid-item v-for="item in list" :key="item.id">
           <project-items-card
             :cardData="item"
             @preview="previewHandle"
             @resize="resizeHandle"
             @delete="deleteHandle(item)"
-            @release="releaseHandle(item, index)"
+            @release="releaseHandle(item)"
             @edit="editHandle"
           ></project-items-card>
         </n-grid-item>
@@ -21,7 +33,7 @@
     </div>
 
     <!-- 分页 -->
-    <div class="list-pagination">
+    <div v-if="!loading && !errorMessage && paginat.count > paginat.limit" class="list-pagination">
       <n-pagination
         :page="paginat.page"
         :page-size="paginat.limit"
@@ -47,13 +59,21 @@
 <script setup lang="ts">
 import { ProjectItemsCard } from '../ProjectItemsCard/index'
 import { ProjectItemsModalCard } from '../ProjectItemsModalCard/index'
-import { icon } from '@/plugins'
 import { useModalDataInit } from './hooks/useModal.hook'
 import { useDataListInit } from './hooks/useData.hook'
 
-const { CopyIcon, EllipsisHorizontalCircleSharpIcon } = icon.ionicons5
 const { modalData, modalShow, closeModal, previewHandle, resizeHandle, editHandle } = useModalDataInit()
-const { loading, paginat, list, changeSize, changePage, releaseHandle, deleteHandle } = useDataListInit()
+const {
+  loading,
+  errorMessage,
+  paginat,
+  list,
+  fetchList,
+  changeSize,
+  changePage,
+  releaseHandle,
+  deleteHandle
+} = useDataListInit()
 </script>
 
 <style lang="scss" scoped>
@@ -63,6 +83,10 @@ $contentHeight: 250px;
   flex-direction: column;
   justify-content: space-between;
   min-height: calc(100vh - #{$--header-height} - 40px - 2px);
+  .list-state {
+    min-height: calc(100vh - #{$--header-height} - 120px);
+    @extend .go-flex-center;
+  }
   .list-content {
     position: relative;
     height: $contentHeight;

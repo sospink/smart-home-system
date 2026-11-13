@@ -1,22 +1,30 @@
 import { request } from "../lib/request";
 import type {
   ApiResponse,
+  BatchImportUsersPayload,
+  BatchImportUsersResult,
   CreateUserPayload,
-  PaginatedList,
   ResetUserPasswordPayload,
   UserListParams,
   UserListItem,
+  UserListResult,
 } from "../types/api";
 
 export function listUsers(params: UserListParams) {
   return request
-    .get<ApiResponse<PaginatedList<UserListItem>>>("/users", { params })
+    .get<ApiResponse<UserListResult>>("/users", { params })
     .then((response) => response.data.data);
 }
 
 export function createUser(payload: CreateUserPayload) {
   return request
     .post<ApiResponse<UserListItem>>("/users", payload)
+    .then((response) => response.data.data);
+}
+
+export function importUsers(payload: BatchImportUsersPayload) {
+  return request
+    .post<ApiResponse<BatchImportUsersResult>>("/users/import", payload)
     .then((response) => response.data.data);
 }
 

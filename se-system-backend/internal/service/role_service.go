@@ -176,6 +176,9 @@ func (s *RoleService) UpdateRole(
 	if err != nil {
 		return nil, err
 	}
+	if nextRole.Code != role.Code {
+		return nil, fmt.Errorf("角色编码创建后不可修改")
+	}
 
 	var duplicate int64
 	if err := s.db.WithContext(ctx).
@@ -189,7 +192,6 @@ func (s *RoleService) UpdateRole(
 	}
 
 	role.TenantCode = currentTenantCode
-	role.Code = nextRole.Code
 	role.Name = nextRole.Name
 	role.Description = nextRole.Description
 	role.PermissionCodes = nextRole.PermissionCodes

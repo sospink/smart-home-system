@@ -54,8 +54,14 @@ type GoviewOssInfo struct {
 
 // GoviewProjectListResult 描述 GoView 项目列表分页结果。
 type GoviewProjectListResult struct {
-	List  []model.GoviewProject `json:"list"`
-	Total int64                 `json:"total"`
+	List  []GoviewProjectListItem `json:"list"`
+	Total int64                   `json:"total"`
+}
+
+// GoviewProjectListItem 描述项目列表中的基础信息与画布可用状态。
+type GoviewProjectListItem struct {
+	model.GoviewProject
+	HasContent bool `json:"hasContent"`
 }
 
 // GoviewProjectDetail 描述 GoView 预览页读取的项目详情。
@@ -79,9 +85,10 @@ type GoviewRegisterInput struct {
 
 // GoviewProjectCreateInput 描述 GoView 新建项目参数。
 type GoviewProjectCreateInput struct {
-	ProjectName string
-	Remarks     string
-	IndexImage  string
+	ProjectName  string
+	Remarks      string
+	IndexImage   string
+	TemplateCode string
 }
 
 // GoviewProjectEditInput 描述 GoView 编辑项目参数。
@@ -118,6 +125,8 @@ type GoviewService struct {
 	redis       *redis.Client
 	jwtManager  *auth.JWTManager
 	authService *AuthService
+	devices     *DeviceService
+	data        *DataService
 }
 
 // NewGoviewService 负责创建 GoView 服务实例。
@@ -126,12 +135,16 @@ func NewGoviewService(
 	redisClient *redis.Client,
 	jwtManager *auth.JWTManager,
 	authService *AuthService,
+	deviceService *DeviceService,
+	dataService *DataService,
 ) *GoviewService {
 	return &GoviewService{
 		db:          db,
 		redis:       redisClient,
 		jwtManager:  jwtManager,
 		authService: authService,
+		devices:     deviceService,
+		data:        dataService,
 	}
 }
 
@@ -141,53 +154,42 @@ func (s *GoviewService) Login(
 	username string,
 	password string,
 ) (*GoviewLoginResult, error) {
-	tokenPair, _, err := s.authService.Login(ctx, strings.TrimSpace(username), password)
+	tokenPair, sessionUser, err := s.authService.Login(ctx, strings.TrimSpace(username), password)
 	if err != nil {
 		return nil, err
 	}
 
-	var user model.User
-	if err := s.db.WithContext(ctx).
-		Where("username = ?", strings.TrimSpace(username)).
-		First(&user).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("用户不存在")
-		}
-
-		return nil, fmt.Errorf("查询 GoView 登录用户失败: %w", err)
-	}
-
-	return s.buildLoginResult(user, tokenPair.AccessToken), nil
+	return s.buildLoginResult(sessionUser, tokenPair.AccessToken), nil
 }
 
 // LoginByUserID 负责为指定用户直接签发 GoView 登录态，供 SSO 与会话恢复复用。
 func (s *GoviewService) LoginByUserID(ctx context.Context, userID uint) (*GoviewLoginResult, error) {
-	user, err := s.getActiveUserByID(ctx, userID)
+	sessionUser, err := s.authService.GetSessionUser(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	tokenPair, err := s.jwtManager.GenerateTokenPair(user.ID, user.Username, user.RoleCode)
+	tokenPair, err := s.jwtManager.GenerateTokenPair(sessionUser.ID, sessionUser.Username, sessionUser.RoleCode)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.buildLoginResult(*user, tokenPair.AccessToken), nil
+	return s.buildLoginResult(sessionUser, tokenPair.AccessToken), nil
 }
 
 // BuildSessionResult 负责基于已有访问令牌恢复当前 GoView 会话。
 func (s *GoviewService) BuildSessionResult(ctx context.Context, accessToken string) (*GoviewLoginResult, error) {
-	claims, err := s.jwtManager.ParseAccessToken(strings.TrimSpace(accessToken))
+	claims, err := s.authService.ParseAccessToken(ctx, strings.TrimSpace(accessToken))
 	if err != nil {
 		return nil, err
 	}
 
-	user, err := s.getActiveUserByID(ctx, claims.UserID)
+	sessionUser, err := s.authService.GetSessionUser(ctx, claims.UserID)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.buildLoginResult(*user, accessToken), nil
+	return s.buildLoginResult(sessionUser, accessToken), nil
 }
 
 // CreateSSOTicket 负责为当前主平台登录用户签发一次性 GoView 票据。
@@ -318,18 +320,47 @@ func (s *GoviewService) CreateProject(
 	if userID == 0 {
 		return nil, fmt.Errorf("缺少当前登录用户，无法创建 GoView 项目")
 	}
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
 	project := &model.GoviewProject{
 		ID:           uuid.NewString(),
 		ProjectName:  projectName,
+		TenantCode:   tenantCode,
 		State:        -1,
 		IndexImage:   strings.TrimSpace(input.IndexImage),
 		Remarks:      strings.TrimSpace(input.Remarks),
 		CreateUserID: userID,
 		IsDelete:     0,
 	}
-	if err := s.db.WithContext(ctx).Create(project).Error; err != nil {
-		return nil, fmt.Errorf("创建 GoView 项目失败: %w", err)
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 先创建项目主体，再按模板可选写入初始画布，保证项目和画布内容同事务落库。
+		if err := tx.Create(project).Error; err != nil {
+			return fmt.Errorf("创建 GoView 项目失败: %w", err)
+		}
+
+		content, err := buildGoviewTemplateContent(input.TemplateCode, projectName)
+		if err != nil {
+			return err
+		}
+		if content == "" {
+			return nil
+		}
+
+		if err := tx.Create(&model.GoviewProjectData{
+			ID:           uuid.NewString(),
+			ProjectID:    project.ID,
+			Content:      content,
+			CreateUserID: userID,
+		}).Error; err != nil {
+			return fmt.Errorf("初始化 GoView 预设模板失败: %w", err)
+		}
+
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	return project, nil
@@ -356,30 +387,101 @@ func (s *GoviewService) EditProject(
 	if input.Remarks != nil {
 		project.Remarks = strings.TrimSpace(*input.Remarks)
 	}
+	var staleIndexFile *model.GoviewFile
 	if input.IndexImage != nil {
-		project.IndexImage = strings.TrimSpace(*input.IndexImage)
+		nextIndexImage := strings.TrimSpace(*input.IndexImage)
+		if nextIndexImage != strings.TrimSpace(project.IndexImage) {
+			staleIndexFile, err = findGoviewFileByReference(ctx, s.db, project.IndexImage)
+			if err != nil {
+				return nil, err
+			}
+		}
+		project.IndexImage = nextIndexImage
 	}
 
-	if err := s.db.WithContext(ctx).Save(project).Error; err != nil {
-		return nil, fmt.Errorf("保存 GoView 项目失败: %w", err)
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(project).Error; err != nil {
+			return fmt.Errorf("保存 GoView 项目失败: %w", err)
+		}
+		if staleIndexFile != nil {
+			if err := tx.Delete(&model.GoviewFile{}, "id = ?", staleIndexFile.ID).Error; err != nil {
+				return fmt.Errorf("清理 GoView 旧缩略图记录失败: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
+	removeGoviewPhysicalFile(staleIndexFile)
 
 	return project, nil
 }
 
-// DeleteProject 负责软删除 GoView 项目。
+// DeleteProject 负责软删除 GoView 项目并清理其不可恢复的画布内容。
 func (s *GoviewService) DeleteProject(ctx context.Context, id string, userID uint) (*model.GoviewProject, error) {
 	project, err := s.getEditableProject(ctx, id, userID)
 	if err != nil {
 		return nil, err
 	}
-
-	project.IsDelete = 1
-	if err := s.db.WithContext(ctx).Save(project).Error; err != nil {
-		return nil, fmt.Errorf("删除 GoView 项目失败: %w", err)
+	indexFile, err := findGoviewFileByReference(ctx, s.db, project.IndexImage)
+	if err != nil {
+		return nil, err
 	}
 
+	if err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// 项目记录用于审计保留软删除标记，画布和缩略图没有恢复入口，删除时同步清理避免形成孤儿数据。
+		project.IsDelete = 1
+		if err := tx.Save(project).Error; err != nil {
+			return fmt.Errorf("删除 GoView 项目失败: %w", err)
+		}
+		if err := tx.Where("project_id = ?", project.ID).Delete(&model.GoviewProjectData{}).Error; err != nil {
+			return fmt.Errorf("清理 GoView 项目画布失败: %w", err)
+		}
+		if indexFile != nil {
+			if err := tx.Delete(&model.GoviewFile{}, "id = ?", indexFile.ID).Error; err != nil {
+				return fmt.Errorf("清理 GoView 项目缩略图记录失败: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	removeGoviewPhysicalFile(indexFile)
+
 	return project, nil
+}
+
+// findGoviewFileByReference 负责把项目缩略图 URL 解析为平台上传文件记录。
+func findGoviewFileByReference(
+	ctx context.Context,
+	db *gorm.DB,
+	reference string,
+) (*model.GoviewFile, error) {
+	cleanReference := strings.TrimSpace(strings.SplitN(reference, "?", 2)[0])
+	fileName := filepath.Base(cleanReference)
+	if cleanReference == "" || fileName == "." || fileName == string(filepath.Separator) {
+		return nil, nil
+	}
+
+	var file model.GoviewFile
+	if err := db.WithContext(ctx).
+		Where("virtual_key = ? OR file_name = ?", fileName, fileName).
+		First(&file).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("查询 GoView 缩略图记录失败: %w", err)
+	}
+	return &file, nil
+}
+
+// removeGoviewPhysicalFile 负责在数据库事务成功后清理已失去引用的本地文件。
+func removeGoviewPhysicalFile(file *model.GoviewFile) {
+	if file == nil || strings.TrimSpace(file.AbsolutePath) == "" {
+		return
+	}
+	// 物理文件可能已由运维清理，删除不存在文件时无需让已完成的业务事务失败。
+	_ = os.Remove(file.AbsolutePath)
 }
 
 // ListProjects 负责分页查询 GoView 项目列表。
@@ -389,10 +491,14 @@ func (s *GoviewService) ListProjects(
 ) (*GoviewProjectListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
 	dbQuery := s.db.WithContext(ctx).
 		Model(&model.GoviewProject{}).
-		Where("is_delete = ?", 0)
+		Where("is_delete = ? AND tenant_code = ?", 0, tenantCode)
 
 	if query.CreateUser != nil && *query.CreateUser > 0 {
 		dbQuery = dbQuery.Where("create_user_id = ?", *query.CreateUser)
@@ -412,8 +518,37 @@ func (s *GoviewService) ListProjects(
 		return nil, fmt.Errorf("查询 GoView 项目列表失败: %w", err)
 	}
 
+	projectIDs := make([]string, 0, len(projects))
+	for index := range projects {
+		projectIDs = append(projectIDs, projects[index].ID)
+	}
+
+	contentProjectIDs := make([]string, 0, len(projectIDs))
+	if len(projectIDs) > 0 {
+		// 一次批量查询补齐画布状态，避免项目列表再逐项请求画布详情。
+		if err := s.db.WithContext(ctx).
+			Model(&model.GoviewProjectData{}).
+			Where("project_id IN ? AND content <> ''", projectIDs).
+			Pluck("project_id", &contentProjectIDs).Error; err != nil {
+			return nil, fmt.Errorf("查询 GoView 项目画布状态失败: %w", err)
+		}
+	}
+
+	contentProjectSet := make(map[string]struct{}, len(contentProjectIDs))
+	for _, projectID := range contentProjectIDs {
+		contentProjectSet[projectID] = struct{}{}
+	}
+	items := make([]GoviewProjectListItem, 0, len(projects))
+	for index := range projects {
+		_, hasContent := contentProjectSet[projects[index].ID]
+		items = append(items, GoviewProjectListItem{
+			GoviewProject: projects[index],
+			HasContent:    hasContent,
+		})
+	}
+
 	return &GoviewProjectListResult{
-		List:  projects,
+		List:  items,
 		Total: total,
 	}, nil
 }
@@ -486,22 +621,34 @@ func (s *GoviewService) UploadFile(
 	return record, nil
 }
 
-// GetProjectData 负责为 GoView 预览页返回项目与画布数据。
+// GetProjectData 负责为 GoView 预览页返回项目与画布数据，并保护未发布设计稿。
 func (s *GoviewService) GetProjectData(ctx context.Context, projectID string) (*GoviewProjectDetail, error) {
 	projectID = strings.TrimSpace(projectID)
 	if projectID == "" {
 		return nil, fmt.Errorf("项目 ID 不能为空")
 	}
 
-	var project model.GoviewProject
-	if err := s.db.WithContext(ctx).
-		Where("id = ? AND is_delete = 0", projectID).
-		First(&project).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("GoView 项目不存在")
-		}
+	project, err := s.findActiveGoviewProject(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
 
-		return nil, fmt.Errorf("查询 GoView 项目失败: %w", err)
+	// 已发布项目允许公开预览；未发布项目只能由当前工作空间内的创建者读取。
+	if project.State != goviewProjectStatePublished {
+		claims, ok := auth.ClaimsFromContext(ctx)
+		if !ok || claims.UserID == 0 {
+			return nil, newAccessError("GoView 项目未发布，请登录后进入设计器查看")
+		}
+		if project.CreateUserID != claims.UserID {
+			return nil, newAccessError("当前登录用户无权读取该 GoView 设计稿")
+		}
+		tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+		if err != nil {
+			return nil, err
+		}
+		if normalizeTenantCode(project.TenantCode) != tenantCode {
+			return nil, newAccessError("当前工作空间无权读取该 GoView 设计稿")
+		}
 	}
 
 	var projectData model.GoviewProjectData
@@ -509,6 +656,13 @@ func (s *GoviewService) GetProjectData(ctx context.Context, projectID string) (*
 		Where("project_id = ?", project.ID).
 		First(&projectData).Error; err != nil && err != gorm.ErrRecordNotFound {
 		return nil, fmt.Errorf("查询 GoView 画布数据失败: %w", err)
+	}
+	if sanitizedContent, changed := sanitizeGoviewPlatformDatasets(projectData.Content); changed {
+		// 旧画布可能持久化过模板模拟值，首次读取时只清理平台数据源组件的数据集。
+		projectData.Content = sanitizedContent
+		if err := s.db.WithContext(ctx).Model(&projectData).Update("content", sanitizedContent).Error; err != nil {
+			return nil, fmt.Errorf("清理 GoView 画布历史模拟数据失败: %w", err)
+		}
 	}
 
 	return &GoviewProjectDetail{
@@ -531,6 +685,11 @@ func (s *GoviewService) SaveProjectData(
 	project, err := s.getEditableProject(ctx, input.ProjectID, input.UserID)
 	if err != nil {
 		return nil, err
+	}
+
+	// 平台数据源组件只保存绑定和样式，不持久化运行期返回值，避免旧数据冒充实时结果。
+	if sanitizedContent, changed := sanitizeGoviewPlatformDatasets(input.Content); changed {
+		input.Content = sanitizedContent
 	}
 
 	var projectData model.GoviewProjectData
@@ -597,7 +756,7 @@ func (s *GoviewService) getActiveUserByID(ctx context.Context, userID uint) (*mo
 }
 
 // buildLoginResult 负责把用户信息和访问令牌转换成 GoView 期望的登录格式。
-func (s *GoviewService) buildLoginResult(user model.User, accessToken string) *GoviewLoginResult {
+func (s *GoviewService) buildLoginResult(user *AuthUser, accessToken string) *GoviewLoginResult {
 	return &GoviewLoginResult{
 		Token: GoviewToken{
 			TokenValue: accessToken,
@@ -613,7 +772,7 @@ func (s *GoviewService) buildLoginResult(user model.User, accessToken string) *G
 	}
 }
 
-// getEditableProject 负责返回当前用户可操作的 GoView 项目。
+// getEditableProject 负责返回当前用户在当前工作空间内可操作的 GoView 项目。
 func (s *GoviewService) getEditableProject(
 	ctx context.Context,
 	projectID string,
@@ -627,19 +786,38 @@ func (s *GoviewService) getEditableProject(
 		return nil, fmt.Errorf("缺少当前登录用户，无法操作 GoView 项目")
 	}
 
-	var project model.GoviewProject
-	if err := s.db.WithContext(ctx).
-		Where("id = ? AND is_delete = 0", projectID).
-		First(&project).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("GoView 项目不存在")
-		}
-
-		return nil, fmt.Errorf("查询 GoView 项目失败: %w", err)
+	project, err := s.findActiveGoviewProject(ctx, projectID)
+	if err != nil {
+		return nil, err
 	}
 
 	if project.CreateUserID != userID {
 		return nil, newAccessError("当前登录用户无权操作该 GoView 项目")
+	}
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	if normalizeTenantCode(project.TenantCode) != tenantCode {
+		return nil, newAccessError("当前工作空间无权操作该 GoView 项目")
+	}
+
+	return project, nil
+}
+
+// findActiveGoviewProject 负责查询未删除的 GoView 项目，并把不存在作为正常业务分支处理。
+func (s *GoviewService) findActiveGoviewProject(ctx context.Context, projectID string) (*model.GoviewProject, error) {
+	var project model.GoviewProject
+	result := s.db.WithContext(ctx).
+		Where("id = ? AND is_delete = 0", strings.TrimSpace(projectID)).
+		Limit(1).
+		Find(&project)
+	if result.Error != nil {
+		return nil, fmt.Errorf("查询 GoView 项目失败: %w", result.Error)
+	}
+	// 软删除项目和不存在项目统一返回明确业务错误，避免数据库层反复记录 record not found。
+	if result.RowsAffected == 0 {
+		return nil, fmt.Errorf("GoView 项目不存在")
 	}
 
 	return &project, nil

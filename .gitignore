@@ -18,6 +18,10 @@
 **/*.tsbuildinfo
 coverage/
 
+# Python SDK 本地编译缓存
+**/__pycache__/
+*.pyc
+
 # 后端运行产物与上传目录
 se-system-backend/static/amis-sdk/
 se-system-backend/static/uploads/

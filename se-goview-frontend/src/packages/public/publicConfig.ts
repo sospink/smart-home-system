@@ -21,6 +21,13 @@ import cloneDeep from 'lodash/cloneDeep'
 // 请求基础属性
 export const requestConfig: RequestConfigType = {
   requestDataType: RequestDataTypeEnum.STATIC,
+  platformDataSource: {
+    enabled: false,
+    sourceCode: '',
+    params: {},
+    mapping: '',
+    refreshInterval: undefined
+  },
   requestHttpType: RequestHttpEnum.GET,
   requestUrl: '',
   requestInterval: undefined,

@@ -6,12 +6,18 @@ import type {
   DeviceItem,
   DeviceListParams,
   DevicePayload,
-  PaginatedList,
+  DeviceListResult,
 } from '../types/api'
 
 export function listDevices(params: DeviceListParams) {
   return request
-    .get<ApiResponse<PaginatedList<DeviceItem>>>('/devices', { params })
+    .get<ApiResponse<DeviceListResult>>('/devices', { params })
+    .then((response) => response.data.data)
+}
+
+export function getDevice(deviceId: number) {
+  return request
+    .get<ApiResponse<DeviceItem>>(`/devices/${deviceId}`)
     .then((response) => response.data.data)
 }
 

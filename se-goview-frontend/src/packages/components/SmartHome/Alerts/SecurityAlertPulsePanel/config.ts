@@ -4,13 +4,11 @@ import { CreateComponentType } from '@/packages/index.d'
 import { SecurityAlertPulsePanelConfig } from './index'
 
 export const option = {
-  title: '安防告警脉冲面板',
-  subtitle: '烟雾、门磁、漏水与离线设备告警态势',
+  title: '安防告警态势',
+  subtitle: '等待平台告警与设备状态快照',
   dataset: [
-    { label: '烟雾告警', value: 1, tone: 'danger', note: '厨房探测器触发' },
-    { label: '门磁异常', value: 2, tone: 'warning', note: '玄关窗磁离线' },
-    { label: '漏水告警', value: 0, tone: 'success', note: '卫生间状态正常' },
-    { label: '离线设备', value: 3, tone: 'warning', note: '环境探头待恢复' }
+    { label: '活动告警', value: 0, tone: 'success', note: '等待告警记录' },
+    { label: '最近同步离线', value: 0, tone: 'success', note: '等待设备状态快照' }
   ]
 }
 

@@ -1,16 +1,44 @@
 import { LogoutOutlined } from '@ant-design/icons'
 import { PageContainer, ProLayout } from '@ant-design/pro-components'
+import { useQueryClient } from '@tanstack/react-query'
 import { Avatar, Button, Tag, Typography } from 'antd'
+import { useEffect, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
 
 import { appMenuItems, findMenuItemByPath, getMenuEntryPath } from '../config/menu'
+import { PlatformConnectivityAlert } from '../components/common/platform-connectivity-alert'
+import { logout } from '../services/auth'
+import { useActiveProjectStore } from '../stores/active-project-store'
 import { useAuthStore } from '../stores/auth-store'
 
 export function ConsoleLayout() {
   const location = useLocation()
   const navigate = useNavigate()
+  const queryClient = useQueryClient()
   const user = useAuthStore((state) => state.user)
+  const refreshToken = useAuthStore((state) => state.refreshToken)
   const clearSession = useAuthStore((state) => state.clearSession)
+  const setActiveProjectId = useActiveProjectStore((state) => state.setActiveProjectId)
+  const [loggingOut, setLoggingOut] = useState(false)
+
+  async function handleLogout() {
+    if (loggingOut) {
+      return
+    }
+
+    setLoggingOut(true)
+    await queryClient.cancelQueries()
+    try {
+      await logout(refreshToken)
+    } catch {
+      // 网络异常时仍清理本地状态，避免用户被困在正在退出的页面。
+    } finally {
+      queryClient.clear()
+      setActiveProjectId(null)
+      clearSession()
+      navigate('/login', { replace: true })
+    }
+  }
 
   const currentMenu = findMenuItemByPath(location.pathname)
   const currentTitle =
@@ -18,7 +46,12 @@ export function ConsoleLayout() {
       ? '管理控制台首页'
       : location.pathname === '/admin/system/deployment'
         ? '部署模式配置'
-      : currentMenu?.name ?? '工作台'
+        : currentMenu?.name ??
+          (/^\/ide\/templates\/[^/]+$/.test(location.pathname) ? '模板详情' : '工作台')
+
+  useEffect(() => {
+    document.title = `${currentTitle} - 工业级全屋智能中枢控制系统`
+  }, [currentTitle])
 
   return (
     <div className="app-shell">
@@ -50,13 +83,18 @@ export function ConsoleLayout() {
         actionsRender={() => [
           <div key="header-actions" className="layout-header-actions">
             <div className="layout-user-badge">
-              <Avatar size={32} style={{ backgroundColor: '#1677ff' }}>
+              <Avatar size={36} className="layout-user-badge__avatar">
                 {user?.display_name?.slice(0, 1) ?? '管'}
               </Avatar>
               <div className="layout-user-badge__meta">
-                <Typography.Text strong className="layout-user-badge__name">
-                  {user?.display_name ?? '未登录'}
-                </Typography.Text>
+                <div className="layout-user-badge__name-row">
+                  <Typography.Text strong className="layout-user-badge__name">
+                    {user?.display_name ?? '未登录'}
+                  </Typography.Text>
+                  <Tag color="blue" bordered={false} className="layout-user-badge__role">
+                    {user?.role_code === 'admin' ? '管理员' : user?.role_code ?? '访客'}
+                  </Tag>
+                </div>
                 <Typography.Text
                   type="secondary"
                   className="layout-user-badge__workspace"
@@ -64,19 +102,14 @@ export function ConsoleLayout() {
                   {user?.workspace_name ?? '未选择工作空间'}
                 </Typography.Text>
               </div>
-              <Tag color="blue" bordered={false} className="layout-user-badge__role">
-                {user?.role_code === 'admin' ? '管理员' : user?.role_code ?? '访客'}
-              </Tag>
             </div>
             <Button
               key="logout"
               type="text"
               icon={<LogoutOutlined />}
               className="layout-header-logout"
-              onClick={() => {
-                clearSession()
-                navigate('/login', { replace: true })
-              }}
+              loading={loggingOut}
+              onClick={() => void handleLogout()}
             >
               退出登录
             </Button>
@@ -84,6 +117,7 @@ export function ConsoleLayout() {
         ]}
       >
         <PageContainer title={currentTitle}>
+          <PlatformConnectivityAlert />
           <Outlet />
         </PageContainer>
       </ProLayout>

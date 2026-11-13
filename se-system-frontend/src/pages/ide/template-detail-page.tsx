@@ -4,36 +4,78 @@ import {
 } from "@ant-design/icons";
 import {
   ProCard,
-  ProDescriptions,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useQuery } from "@tanstack/react-query";
-import { Button, Descriptions, Empty, List, Space, Tag, Typography } from "antd";
+import { Alert, Button, Descriptions, Empty, List, Space, Tag, Typography } from "antd";
+import { useSyncExternalStore } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
+import {
+  getRequestErrorDescription,
+  getRequestErrorStatus,
+} from "../../lib/request";
 import { getTemplateDetail } from "../../services/templates";
 
 // 合同第44条：模板详情页需完整展示功能、预览、架构、API 与使用指南。
 export function TemplateDetailPage() {
   const navigate = useNavigate();
   const { templateCode = "" } = useParams();
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
 
   const detailQuery = useQuery({
     queryKey: ["template-detail", templateCode],
     queryFn: () => getTemplateDetail(templateCode),
-    enabled: Boolean(templateCode),
+    enabled: platformReachable && Boolean(templateCode),
   });
 
-  const detail = detailQuery.data;
+  const detailUnavailable = !platformReachable || detailQuery.isError;
+  const detail = detailUnavailable ? undefined : detailQuery.data;
 
   if (!templateCode) {
     return <Empty description="缺少模板标识，无法查看详情" />;
   }
 
   if (!detail) {
+    const errorStatus = getRequestErrorStatus(detailQuery.error);
+    const isNotFound = errorStatus === 404;
+
     return (
       <ProCard loading={detailQuery.isLoading}>
-        {!detailQuery.isLoading ? <Empty description="当前模板详情不存在" /> : null}
+        {!platformReachable ? (
+          <Empty description="平台服务暂不可达，正在等待自动恢复" />
+        ) : detailQuery.isError ? (
+          <Alert
+            showIcon
+            type={isNotFound ? "warning" : "error"}
+            message={isNotFound ? "当前模板不存在" : "模板详情加载失败"}
+            description={getRequestErrorDescription(
+              detailQuery.error,
+              isNotFound
+                ? "该模板可能已下线，请返回模板列表重新选择。"
+                : "当前无法获取模板详情，请检查网络或服务状态后重试。",
+            )}
+            action={
+              <Space>
+                <Button onClick={() => navigate("/ide/templates")}>返回模板列表</Button>
+                <Button type="primary" onClick={() => void detailQuery.refetch()}>
+                  重新加载
+                </Button>
+              </Space>
+            }
+          />
+        ) : !detailQuery.isLoading ? (
+          <Empty description="当前模板详情不存在" />
+        ) : null}
       </ProCard>
     );
   }
@@ -74,19 +116,18 @@ export function TemplateDetailPage() {
         </Space>
       </ProCard>
 
-      <ProDescriptions
+      <Descriptions
         column={2}
-        dataSource={detail}
-        columns={[
-          { title: "模板编码", dataIndex: "code" },
-          { title: "默认版本", dataIndex: "default_version" },
+        items={[
+          { key: "code", label: "模板编码", children: detail.code },
+          { key: "version", label: "默认版本", children: detail.default_version },
           {
-            title: "覆盖场景",
-            dataIndex: "scenes",
+            key: "scenes",
+            label: "覆盖场景",
             span: 2,
-            render: (_, record) => (
+            children: (
               <Space wrap>
-                {record.scenes.map((item) => (
+                {detail.scenes.map((item) => (
                   <Tag key={item} color="blue">
                     {item}
                   </Tag>
@@ -132,7 +173,15 @@ export function TemplateDetailPage() {
             renderItem={(item) => (
               <List.Item>
                 <Descriptions column={1} size="small" colon={false}>
-                  <Descriptions.Item label="接口">{`${item.method} ${item.path}`}</Descriptions.Item>
+                  <Descriptions.Item label="接口">
+                    <Space size={8} wrap>
+                      <Tag color="processing">{item.method}</Tag>
+                      <Typography.Text code copyable={{ text: item.path }}>
+                        {item.path}
+                      </Typography.Text>
+                      {item.path.includes(":") ? <Tag color="warning">需替换参数</Tag> : null}
+                    </Space>
+                  </Descriptions.Item>
                   <Descriptions.Item label="名称">{item.name}</Descriptions.Item>
                   <Descriptions.Item label="说明">{item.description}</Descriptions.Item>
                 </Descriptions>

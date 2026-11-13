@@ -42,6 +42,13 @@ export function getAPIPlatformDocumentation() {
     .then((response) => response.data.data);
 }
 
+export function exportAPIPlatformCatalog(format: "json" | "csv") {
+  return request.get<Blob>("/api-platform/catalog/export", {
+    params: { format },
+    responseType: "blob",
+  });
+}
+
 export function executeAPIDebugger(payload: APIDebuggerExecuteRequest) {
   return request
     .post<ApiResponse<APIDebuggerExecuteResult>>("/api-platform/debugger/execute", payload)

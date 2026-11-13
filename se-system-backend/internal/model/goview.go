@@ -6,6 +6,7 @@ import "time"
 type GoviewProject struct {
 	ID           string    `gorm:"primaryKey;size:64" json:"id"`
 	ProjectName  string    `gorm:"size:255;not null" json:"projectName"`
+	TenantCode   string    `gorm:"size:64;index;not null;default:sample-room-a" json:"tenant_code"`
 	State        int16     `gorm:"not null;default:-1" json:"state"`
 	IndexImage   string    `gorm:"size:500" json:"indexImage"`
 	Remarks      string    `gorm:"size:500" json:"remarks"`

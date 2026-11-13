@@ -4,7 +4,7 @@
       <fish-icon></fish-icon>
     </n-icon>
     <n-text @click="handleFocus">
-      工作空间 -
+      大屏项目 -
       <n-button v-show="!focus" secondary size="tiny">
         <span class="title">
           {{ comTitle }}
@@ -54,7 +54,7 @@ const comTitle = computed(() => {
   // eslint-disable-next-line vue/no-side-effects-in-computed-properties
   title.value = title.value.replace(/\s/g, '')
   const newTitle = title.value.length ? title.value : '新项目'
-  setTitle(`工作空间-${newTitle}`)
+  setTitle(`大屏项目-${newTitle}`)
   chartEditStore.setEditCanvasConfig(EditCanvasConfigEnum.PROJECT_NAME, newTitle)
   return newTitle
 })

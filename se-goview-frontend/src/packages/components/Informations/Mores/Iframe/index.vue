@@ -1,6 +1,9 @@
 <template>
   <div :style="getStyle(borderRadius)">
-    <iframe :src="option.dataset" :width="w" :height="h" style="border-width: 0"></iframe>
+    <iframe v-if="option.dataset" :src="option.dataset" :width="w" :height="h" style="border-width: 0"></iframe>
+    <div v-else class="iframe-empty" :style="{ width: `${w}px`, height: `${h}px` }">
+      请在右侧配置要嵌入的页面地址
+    </div>
   </div>
 </template>
 
@@ -47,3 +50,15 @@ useChartDataFetch(props.chartConfig, useChartEditStore, (newData: string) => {
   option.dataset = newData
 })
 </script>
+
+<style lang="scss" scoped>
+.iframe-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  color: rgba(255, 255, 255, 0.6);
+  border: 1px dashed rgba(255, 255, 255, 0.24);
+  background: rgba(6, 16, 31, 0.72);
+}
+</style>

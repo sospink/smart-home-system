@@ -7,6 +7,7 @@ import { TableList } from '@/packages/components/Tables/index'
 import { PhotoList } from '@/packages/components/Photos/index'
 import { IconList } from '@/packages/components/Icons/index'
 import { PackagesCategoryEnum, PackagesType, ConfigType, FetchComFlagType } from '@/packages/index.d'
+import { RequestContentTypeEnum, RequestDataTypeEnum, RequestHttpEnum } from '@/enums/httpEnum'
 
 const configModules: Record<string, { default: string }> = import.meta.glob('./components/**/config.vue', {
   eager: true
@@ -50,10 +51,49 @@ export const createComponent = async (targetData: ConfigType) => {
   if (redirectComponent) {
     const [packageName, categoryName, keyName] = redirectComponent.split('/')
     const redirectChart = await loadConfig(packageName, categoryName, keyName)
-    return new redirectChart.default()
+    return attachSmartHomePlatformDataSource(new redirectChart.default())
   }
   const chart = await loadConfig(targetData.package, category, key)
-  return new chart.default()
+  return attachSmartHomePlatformDataSource(new chart.default())
+}
+
+const smartHomeDataSourceMap: Record<string, string> = {
+  DeviceOnlineOverviewCard: 'devices-status-overview',
+  DeviceOnlineCapsuleMatrix: 'devices-status-overview',
+  DeviceStatusIndicatorLights: 'devices-status-overview',
+  RoomEnvironmentMetricsCard: 'environment-trend',
+  EnvironmentTrendLine: 'environment-trend',
+  RoomStatusCabin: 'devices-status-overview',
+  RoomDeviceRankingChart: 'devices-status-overview',
+  HomeEnergyTrendChart: 'energy-analytics',
+  DeviceTypeDonutChart: 'devices-status-overview',
+  AlertEventTrendChart: 'alert-events',
+  SecurityAlertPulsePanel: 'alert-events',
+  SceneLinkageRecordList: 'scene-linkage',
+  SceneLinkageTimeline: 'scene-linkage'
+}
+
+const attachSmartHomePlatformDataSource = (component: any) => {
+  const sourceCode = smartHomeDataSourceMap[component?.key]
+  if (!sourceCode || !component?.request) return component
+
+  component.request.requestDataType = RequestDataTypeEnum.AJAX
+  component.request.requestHttpType = RequestHttpEnum.POST
+  component.request.requestUrl = ''
+  component.request.requestContentType = RequestContentTypeEnum.DEFAULT
+  component.request.platformDataSource = {
+    enabled: true,
+    sourceCode,
+    params: {
+      page: 1,
+      pageSize: 50,
+      sourceScope: 'real'
+    },
+    mapping: '',
+    refreshInterval: undefined
+  }
+
+  return component
 }
 
 /**

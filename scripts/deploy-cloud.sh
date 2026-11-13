@@ -32,7 +32,13 @@ BOOTSTRAP_ADMIN_PASSWORD="${BOOTSTRAP_ADMIN_PASSWORD:-change_me}"
 BOOTSTRAP_ADMIN_DISPLAY_NAME="${BOOTSTRAP_ADMIN_DISPLAY_NAME:-系统管理员}"
 
 IDE_BASE_URL="${IDE_BASE_URL:-http://42.240.132.79:8443}"
-IDE_PASSWORD="${IDE_PASSWORD:-root@2025}"
+IDE_PASSWORD="${IDE_PASSWORD:-}"
+IDE_WORKSPACE_PATH="${IDE_WORKSPACE_PATH:-/home/coder/project/ide-workspace}"
+IDE_WORKSPACE_HOST_PATH="${IDE_WORKSPACE_HOST_PATH:-/home/ubuntu/projects/smart-home/ide-workspace}"
+
+if [[ -z "$IDE_PASSWORD" && -f "$RUNTIME_DIR/ide-password.txt" ]]; then
+  IDE_PASSWORD="$(tr -d '\r\n' < "$RUNTIME_DIR/ide-password.txt")"
+fi
 
 RELEASE_KEEP_COUNT="${RELEASE_KEEP_COUNT:-5}"
 RELEASE_NAME="$(date '+%Y%m%d-%H%M%S')"
@@ -52,6 +58,7 @@ require_local_env() {
   [[ -n "$REMOTE_HOST" ]] || fail "请设置 REMOTE_HOST。"
   [[ -n "$REMOTE_USER" ]] || fail "请设置 REMOTE_USER。"
   [[ -n "$REMOTE_PASSWORD" ]] || fail "请设置 REMOTE_PASSWORD。"
+	[[ -n "$IDE_PASSWORD" ]] || fail "请通过 IDE_PASSWORD 或 .runtime/ide-password.txt 配置在线 IDE 密码。"
 }
 
 require_local_cmd() {
@@ -79,7 +86,8 @@ prepare_local_stage_dir() {
     "$LOCAL_STAGE_DIR/frontend" \
     "$LOCAL_STAGE_DIR/frontend/amis-sdk" \
     "$LOCAL_STAGE_DIR/goview" \
-    "$LOCAL_STAGE_DIR/amis"
+    "$LOCAL_STAGE_DIR/amis" \
+    "$LOCAL_STAGE_DIR/ide-workspace"
 }
 
 build_backend() {
@@ -132,6 +140,11 @@ build_amis() {
   cp -R "$ROOT_DIR/se-amis-editor-frontend/node_modules/amis/sdk/." "$LOCAL_STAGE_DIR/frontend/amis-sdk/"
 }
 
+prepare_ide_workspace() {
+  log "准备在线 IDE 示例工作区..."
+  cp -R "$ROOT_DIR/ide-workspace/." "$LOCAL_STAGE_DIR/ide-workspace/"
+}
+
 rewrite_amis_index_for_proxy() {
   local index_file="$ROOT_DIR/se-amis-editor-frontend/dist/index.html"
 
@@ -156,6 +169,7 @@ write_release_metadata() {
 主平台地址：http://$PUBLIC_HOST:$FRONTEND_PORT/login
 GoView 地址：http://$PUBLIC_HOST:$GOVIEW_PORT/#/login
 Amis 地址：http://$PUBLIC_HOST:$AMIS_PORT/#/preview
+在线 IDE 工作区：$IDE_WORKSPACE_PATH
 远端后端健康检查：http://127.0.0.1:$BACKEND_PORT/healthz
 EOF
 }
@@ -319,7 +333,14 @@ SHS_BOOTSTRAP_ADMIN_PASSWORD=$BOOTSTRAP_ADMIN_PASSWORD
 SHS_BOOTSTRAP_ADMIN_DISPLAY_NAME=$BOOTSTRAP_ADMIN_DISPLAY_NAME
 SHS_IDE_BASE_URL=$IDE_BASE_URL
 SHS_IDE_PASSWORD=$IDE_PASSWORD
+SHS_IDE_WORKSPACE_PATH=$IDE_WORKSPACE_PATH
 ENVEOF
+}
+
+prepare_ide_workspace() {
+  mkdir -p "$IDE_WORKSPACE_HOST_PATH"
+  rsync -a --delete "$REMOTE_RELEASE_DIR/ide-workspace/" "$IDE_WORKSPACE_HOST_PATH/"
+  chmod -R a+rX "$IDE_WORKSPACE_HOST_PATH"
 }
 
 prepare_release_layout() {
@@ -611,6 +632,7 @@ main() {
 
   printf '[远端部署] 开始整理发布目录...\n'
   prepare_release_layout
+  prepare_ide_workspace
   ensure_nginx_static_permissions
 
   printf '[远端部署] 开始安装 systemd 与 Nginx 配置...\n'
@@ -671,6 +693,8 @@ EOF
     "BOOTSTRAP_ADMIN_DISPLAY_NAME=$(printf '%q' "$BOOTSTRAP_ADMIN_DISPLAY_NAME")" \
     "IDE_BASE_URL=$(printf '%q' "$IDE_BASE_URL")" \
     "IDE_PASSWORD=$(printf '%q' "$IDE_PASSWORD")" \
+    "IDE_WORKSPACE_PATH=$(printf '%q' "$IDE_WORKSPACE_PATH")" \
+    "IDE_WORKSPACE_HOST_PATH=$(printf '%q' "$IDE_WORKSPACE_HOST_PATH")" \
     "RELEASE_KEEP_COUNT=$(printf '%q' "$RELEASE_KEEP_COUNT")"
   run_remote \
     "${remote_env_prefix}bash -s" <"$remote_script"
@@ -694,6 +718,7 @@ print_summary() {
 - 主平台登录页：http://${PUBLIC_HOST}:${FRONTEND_PORT}/login
 - GoView 登录页：http://${PUBLIC_HOST}:${GOVIEW_PORT}/#/login
 - Amis 子系统：http://${PUBLIC_HOST}:${AMIS_PORT}/#/preview
+- 在线 IDE 示例工作区：${IDE_WORKSPACE_PATH}
 - 远端后端健康检查：http://127.0.0.1:${BACKEND_PORT}/healthz
 - 远端发布目录：${REMOTE_RELEASE_DIR}
 - 当前软链接：${DEPLOY_BASE_DIR}/current
@@ -725,6 +750,7 @@ main() {
   build_frontend
   build_goview
   build_amis
+  prepare_ide_workspace
   write_release_metadata
   upload_release
   run_remote_deploy_script

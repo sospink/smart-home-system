@@ -1,19 +1,21 @@
 app:
   name: smart-home-system
   env: dev
-  public_base_url: http://localhost:8080
+  public_base_url: http://localhost:8081
 
 http:
   host: 0.0.0.0
-  port: 8080
+  port: 8082
   read_timeout: 10s
   write_timeout: 10s
   idle_timeout: 60s
   shutdown_timeout: 10s
 
 ide:
-  base_url: http://42.240.132.79:8443
-  password: root@2025
+  # 在线 IDE 地址与密码应通过 SHS_IDE_BASE_URL / SHS_IDE_PASSWORD 注入。
+  base_url: ""
+  password: ""
+  workspace_path: /home/coder/project/ide-workspace
 
 baas:
   database_capacity_gb: 10
@@ -23,6 +25,33 @@ baas:
     access_key: minioadmin
     secret_key: change_me
     use_ssl: false
+
+# Home Assistant 地址、端口和实体筛选由“设备接入网关”页面配置。
+# 长期访问令牌只通过 SHS_HOME_ASSISTANT_TOKEN 环境变量注入，禁止写入前端或提交到仓库。
+home_assistant:
+  token: ""
+  request_timeout: 5s
+  confirmation_timeout: 10s
+
+# MQTT 密码只通过 SHS_MQTT_PASSWORD 环境变量注入，禁止提交真实凭据。
+mqtt:
+  enabled: false
+  broker_url: tcp://127.0.0.1:1883
+  client_id: smart-home-system-backend
+  username: ""
+  password: ""
+  connect_timeout: 5s
+  operation_timeout: 3s
+
+# InfluxDB Token 只通过 SHS_INFLUXDB_TOKEN 环境变量注入。
+influxdb:
+  enabled: false
+  url: http://127.0.0.1:8086
+  token: ""
+  org: smart-home-system
+  bucket: telemetry
+  retention_days: 180
+  request_timeout: 5s
 
 websocket:
   device_status_path: /api/v1/ws/device-status

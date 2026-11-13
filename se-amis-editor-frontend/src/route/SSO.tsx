@@ -32,8 +32,10 @@ export default class SSO extends React.Component<SSOProps, SSOState> {
     }
 
     try {
-      await consumeSSOTicket(ticket);
-      this.props.history.replace(redirect);
+      const session = await consumeSSOTicket(ticket);
+      const redirectUrl = new URL(redirect, window.location.origin);
+      redirectUrl.searchParams.set('amisToken', session.token.tokenValue);
+      this.props.history.replace(`${redirectUrl.pathname}${redirectUrl.search}`);
     } catch (error) {
       this.setState({
         loading: false,

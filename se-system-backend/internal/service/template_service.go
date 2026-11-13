@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // TemplateService 负责应用模板库、模板导入和脚手架生成能力。
@@ -170,6 +172,10 @@ func (s *TemplateService) ImportTemplate(
 	templateCode string,
 	input TemplateImportInput,
 ) (*TemplateImportResult, error) {
+	if s.projectService == nil || s.projectService.amis == nil {
+		return nil, fmt.Errorf("低代码页面服务不可用，无法完成模板导入")
+	}
+
 	definition, err := findTemplateDefinition(templateCode)
 	if err != nil {
 		return nil, err
@@ -196,32 +202,61 @@ func (s *TemplateService) ImportTemplate(
 		projectDescription = definition.Summary
 	}
 
-	project, err := s.projectService.CreateProject(ctx, ProjectInput{
-		Name:           projectName,
-		ProjectCode:    projectCode,
-		TargetType:     targetType,
-		Status:         "draft",
-		TemplateName:   definition.Name,
-		ModuleCount:    definition.RecommendedModules,
-		ComponentCount: definition.RecommendedWidgets,
-		OwnerName:      ownerName,
-		Description:    projectDescription,
-		EntryPath:      fmt.Sprintf("/apps/%s", projectCode),
-		LatestVersion:  definition.DefaultVersion,
-	})
+	// 模板导入必须同时生成项目与低代码页面，避免后续编辑器只打开通用默认页。
+	schemaJSON, err := buildTemplateAmisSchema(projectName, projectCode, targetType, definition)
 	if err != nil {
 		return nil, err
 	}
 
+	var pageResult *AmisProjectPageResult
+	err = s.projectService.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		transactionProjectService := s.projectService.withTransaction(tx)
+		project, createErr := transactionProjectService.CreateProject(ctx, ProjectInput{
+			Name:           projectName,
+			ProjectCode:    projectCode,
+			TargetType:     targetType,
+			Status:         "draft",
+			TemplateName:   definition.Name,
+			ModuleCount:    definition.RecommendedModules,
+			ComponentCount: definition.RecommendedWidgets,
+			OwnerName:      ownerName,
+			Description:    projectDescription,
+			EntryPath:      templateProjectEntryPath(targetType),
+			LatestVersion:  definition.DefaultVersion,
+		})
+		if createErr != nil {
+			return createErr
+		}
+
+		// 项目和模板专属页面必须在同一事务中落库，避免异常时留下不可编辑的半成品。
+		pageResult, createErr = transactionProjectService.amis.SaveProjectPage(ctx, AmisProjectPageSaveInput{
+			ProjectID:  project.ID,
+			SchemaJSON: schemaJSON,
+			UpdatedBy:  ownerName,
+		})
+		return createErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("导入模板项目失败: %w", err)
+	}
+
 	return &TemplateImportResult{
 		Template: definition.TemplateListItem,
-		Project:  *project,
+		Project:  pageResult.Project,
 		NextActions: []string{
-			"继续进入低代码工作台进行个性化修改",
+			"模板专属低代码页面已初始化，可进入低代码工作台继续修改",
 			"根据模板内置 API 和组件配置补充项目参数",
 			"完成后可继续进入版本控制、打包和发布链路",
 		},
 	}, nil
+}
+
+// templateProjectEntryPath 负责按产物类型写入编辑态项目入口，公开地址由发布服务另行生成。
+func templateProjectEntryPath(targetType string) string {
+	if targetType == "H5" {
+		return "/pages/home"
+	}
+	return "/"
 }
 
 // GenerateScaffold 负责导出模板脚手架压缩包。
@@ -270,11 +305,11 @@ func (s *TemplateService) GenerateScaffold(
 	fileContents := map[string]string{
 		"manifest.json":               string(manifestJSON),
 		"src/config/app-config.json":  buildTemplateConfigJSON(projectName, projectCode, targetType, definition),
-		"src/pages/home-page.json":    buildTemplatePageJSON(definition),
+		"src/pages/home-page.json":    buildTemplatePageJSON(projectName, projectCode, targetType, definition),
 		"src/components/catalog.json": buildTemplateCatalogJSON(definition),
 	}
 
-	if input.IncludeReadme || !input.IncludeMockData {
+	if input.IncludeReadme {
 		fileContents["README.md"] = buildTemplateReadme(projectName, packageManager, definition)
 	}
 	if input.IncludeMockData {
@@ -378,20 +413,130 @@ func buildTemplateConfigJSON(projectName string, projectCode string, targetType 
 	return string(content)
 }
 
-func buildTemplatePageJSON(definition templateDefinition) string {
-	modules := make([]map[string]string, 0, len(definition.Modules))
-	for _, module := range definition.Modules {
-		modules = append(modules, map[string]string{
-			"name":        module.Name,
-			"description": module.Description,
+func buildTemplatePageJSON(projectName string, projectCode string, targetType string, definition templateDefinition) string {
+	content, err := buildTemplateAmisSchema(projectName, projectCode, targetType, definition)
+	if err != nil {
+		return `{"type":"page","title":"模板页面初始化失败","body":"模板页面配置生成失败"}`
+	}
+	return content
+}
+
+func buildTemplateAmisSchema(projectName string, projectCode string, targetType string, definition templateDefinition) (string, error) {
+	// 这里生成的是可被 Amis 子系统继续编辑的页面骨架，导入和脚手架导出共用同一份结构。
+	schema := map[string]any{
+		"type":      "page",
+		"title":     projectName + " 低代码工作台",
+		"className": "smart-dashboard-page template-powered-page",
+		"data": map[string]any{
+			"templateCode":          definition.Code,
+			"templateName":          definition.Name,
+			"projectCode":           projectCode,
+			"targetType":            targetType,
+			"scenes":                definition.Scenes,
+			"templateApiReferences": definition.APIReferences,
+		},
+		"body": []any{
+			smartDashboardContainer("smart-dashboard-root", []any{
+				smartDashboardContainer("smart-dashboard", []any{
+					smartDashboardComponent("smart-dashboard-hero", map[string]any{
+						"title":    definition.Name,
+						"subtitle": definition.Summary,
+						"status":   targetType + " 模板已初始化",
+						"syncText": "模板编码：" + definition.Code,
+					}),
+					smartDashboardContainer("smart-dashboard__metrics", []any{
+						smartDashboardComponent("smart-dashboard-metric-card", map[string]any{"label": "预置模块", "value": definition.RecommendedModules, "unit": "个", "trend": strings.Join(definition.Scenes, " / "), "desktopSpan": 3}),
+						smartDashboardComponent("smart-dashboard-metric-card", map[string]any{"label": "推荐组件", "value": definition.RecommendedWidgets, "unit": "个", "trend": "可继续拖拽调整", "desktopSpan": 3}),
+						smartDashboardComponent("smart-dashboard-metric-card", map[string]any{"label": "适配终端", "value": targetType, "unit": "", "trend": strings.Join(definition.TargetTypes, " / "), "desktopSpan": 3}),
+						smartDashboardComponent("smart-dashboard-metric-card", map[string]any{"label": "API 参考", "value": len(definition.APIReferences), "unit": "个", "trend": "复用平台 /api/v1", "desktopSpan": 3}),
+					}),
+					smartDashboardContainer("smart-dashboard__main", []any{
+						smartDashboardComponent("smart-dashboard-trend-panel", map[string]any{
+							"title":       "模板接口参考",
+							"subtitle":    "API 参考",
+							"desktopSpan": 7,
+							"items":       buildTemplateAPIItems(definition.APIReferences),
+							"values":      buildTemplateSceneValues(definition.Scenes),
+						}),
+						smartDashboardComponent("smart-dashboard-room-panel", map[string]any{
+							"title":       "预置业务模块",
+							"subtitle":    definition.Category + " 模板骨架",
+							"desktopSpan": 5,
+							"items":       buildTemplateModuleItems(definition.Modules),
+						}),
+					}),
+					smartDashboardContainer("smart-dashboard__secondary", []any{
+						smartDashboardComponent("smart-dashboard-alert-panel", map[string]any{
+							"title":       "合同场景覆盖",
+							"subtitle":    "模板验收映射",
+							"desktopSpan": 6,
+							"items":       buildTemplateSceneItems(definition.Scenes),
+						}),
+						smartDashboardComponent("smart-dashboard-scene-panel", map[string]any{
+							"title":       "导入后配置建议",
+							"subtitle":    "后续动作",
+							"desktopSpan": 6,
+							"actions":     definition.UsageGuide,
+						}),
+					}),
+					smartDashboardContainer("smart-dashboard__runtime", []any{
+						smartDashboardComponent("smart-dashboard-room-panel", map[string]any{
+							"title":       "当前工作空间真实设备",
+							"subtitle":    "平台运行数据",
+							"apiBinding":  "/api/amis/runtime/dashboard",
+							"desktopSpan": 12,
+							"items":       []string{},
+						}),
+					}),
+				}),
+			}),
+		},
+	}
+
+	content, err := json.Marshal(schema)
+	if err != nil {
+		return "", fmt.Errorf("生成模板低代码页面失败: %w", err)
+	}
+	return string(content), nil
+}
+
+func buildTemplateAPIItems(items []TemplateAPIItem) []any {
+	result := make([]any, 0, len(items))
+	for _, item := range items {
+		result = append(result, fmt.Sprintf("%s %s|%s|%s", item.Method, item.Path, item.Name, item.Description))
+	}
+	if len(result) == 0 {
+		return []any{"GET /api/v1/devices|设备列表|读取当前工作空间设备数据"}
+	}
+	return result
+}
+
+func buildTemplateModuleItems(items []TemplateModuleItem) []any {
+	result := make([]any, 0, len(items))
+	for _, item := range items {
+		result = append(result, fmt.Sprintf("%s|%s|已初始化", item.Name, item.Description))
+	}
+	return result
+}
+
+func buildTemplateSceneItems(items []string) []any {
+	result := make([]any, 0, len(items))
+	for _, item := range items {
+		result = append(result, fmt.Sprintf("高|%s|已映射到合同场景", item))
+	}
+	return result
+}
+
+func buildTemplateSceneValues(items []string) []any {
+	result := make([]any, 0, len(items))
+	for index, item := range items {
+		result = append(result, map[string]any{
+			"label": item,
+			"value": "已覆盖",
+			"width": 56 + index*8,
 		})
 	}
-	content, _ := json.MarshalIndent(map[string]any{
-		"template":           definition.Name,
-		"preview_highlights": definition.PreviewHighlights,
-		"modules":            modules,
-	}, "", "  ")
-	return string(content)
+	return result
 }
 
 func buildTemplateCatalogJSON(definition templateDefinition) string {
@@ -418,14 +563,28 @@ func buildTemplateReadme(projectName string, packageManager string, definition t
 func buildTemplateMockJSON(definition templateDefinition) string {
 	content, _ := json.MarshalIndent(map[string]any{
 		"template_code": definition.Code,
+		"is_sample":     true,
+		"usage":         "仅用于脚手架本地界面预览，不得作为真实设备或业务统计数据",
 		"metrics": []map[string]any{
-			{"name": "online_rate", "value": 96},
-			{"name": "energy_kwh", "value": 328.6},
-			{"name": "temperature", "value": 24.3},
+			{"name": "online_rate", "value": 96, "is_sample": true},
+			{"name": "energy_kwh", "value": 328.6, "is_sample": true},
+			{"name": "temperature", "value": 24.3, "is_sample": true},
 		},
 		"scenes": definition.Scenes,
 	}, "", "  ")
 	return string(content)
+}
+
+// templateScaffoldFiles 返回脚手架工具真实可导出的完整文件清单，选配文件在说明中明确生成条件。
+func templateScaffoldFiles() []TemplateScaffoldFile {
+	return []TemplateScaffoldFile{
+		{Path: "manifest.json", Description: "项目名称、模板编码、目标端与推荐步骤清单"},
+		{Path: "src/config/app-config.json", Description: "应用基础配置与模板场景信息"},
+		{Path: "src/pages/home-page.json", Description: "与模板导入同源的 Amis 首页页面骨架"},
+		{Path: "src/components/catalog.json", Description: "模板组件、API 参考与脚手架目录"},
+		{Path: "README.md", Description: "勾选“包含 README”后生成的项目说明"},
+		{Path: "mock/template-data.json", Description: "勾选“包含示例数据”后生成，内容带明确样例标识"},
+	}
 }
 
 var templateDefinitions = []templateDefinition{
@@ -448,10 +607,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "面向整屋照明控制场景，默认包含分区控制、亮度联动和照明分组。",
 		PreviewHighlights:  []string{"楼层导航", "房间灯光状态看板", "快捷场景面板", "照明设备实时状态"},
 		Architecture:       []string{"Amis 页面布局", "设备状态数据面板", "照明控制 API 编排", "H5 输出适配层"},
-		APIReferences:      []TemplateAPIItem{{Name: "灯光设备列表", Method: "GET", Path: "/api/v1/devices?category=智能照明", Description: "查询照明设备列表"}, {Name: "灯光状态聚合", Method: "GET", Path: "/api/v1/data/analytics?metricType=online_rate", Description: "读取照明状态统计指标"}},
+		APIReferences:      []TemplateAPIItem{{Name: "灯光设备列表", Method: "GET", Path: "/api/v1/devices?category=light&sourceScope=real", Description: "查询当前工作空间真实灯光实体"}, {Name: "灯光开关遥测", Method: "GET", Path: "/api/v1/data/query?metricType=switch_state&sourceScope=real", Description: "读取真实灯光开关状态上报"}},
 		UsageGuide:         []string{"导入模板后先绑定照明类设备", "补充房间分组与楼层信息", "在低代码工作台中调整面板布局"},
 		ImportGuide:        []string{"创建照明项目", "自动导入默认模块", "跳转到工作台继续配置"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/home-page.json", Description: "首页面板配置"}, {Path: "src/config/app-config.json", Description: "应用基础配置"}, {Path: "src/components/catalog.json", Description: "模板组件目录"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 6,
 		RecommendedWidgets: 14,
 	},
@@ -474,10 +633,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "用于环境监测与调节联动，适合空调、新风、地暖和环境传感器组合展示。",
 		PreviewHighlights:  []string{"温湿度双曲线", "新风联动开关", "告警阈值提醒"},
 		Architecture:       []string{"环境数据采集规则", "趋势分析图表", "设备控制命令面板"},
-		APIReferences:      []TemplateAPIItem{{Name: "环境数据查询", Method: "GET", Path: "/api/v1/data/query?metricType=temperature", Description: "查询温度数据"}, {Name: "设备控制", Method: "POST", Path: "/api/v1/baas/functions/:id/run", Description: "触发环境调节函数"}},
+		APIReferences:      []TemplateAPIItem{{Name: "环境数据查询", Method: "GET", Path: "/api/v1/data/query?metricType=temperature&sourceScope=real", Description: "查询真实温度采集数据"}, {Name: "设备控制", Method: "POST", Path: "/api/v1/devices/:id/control", Description: "替换设备 ID 后下发真实设备控制指令"}},
 		UsageGuide:         []string{"绑定环境设备与传感器", "设置温湿度阈值", "调整联动策略"},
 		ImportGuide:        []string{"导入模板并选择目标类型", "确认环境设备清单", "生成可视化调节面板"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/env-board.json", Description: "环境调节面板配置"}, {Path: "mock/template-data.json", Description: "默认环境数据样本"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 5,
 		RecommendedWidgets: 12,
 	},
@@ -500,10 +659,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "面向家庭安防与门禁管理，整合门锁、门磁、摄像头和异常告警联动。",
 		PreviewHighlights:  []string{"访客时间线", "安防告警面板", "门禁控制卡片"},
 		Architecture:       []string{"告警数据采集", "设备状态监控", "分享与回放入口"},
-		APIReferences:      []TemplateAPIItem{{Name: "安防事件列表", Method: "GET", Path: "/api/v1/data/query?sourceType=operation", Description: "查询安防事件"}, {Name: "摄像头状态", Method: "GET", Path: "/api/v1/devices?category=安防", Description: "查询安防设备"}},
+		APIReferences:      []TemplateAPIItem{{Name: "安防告警数据", Method: "GET", Path: "/api/v1/data/query?sourceType=alert&sourceScope=real", Description: "查询当前工作空间真实安防告警采集数据"}, {Name: "安防设备列表", Method: "GET", Path: "/api/v1/devices?sourceScope=real", Description: "读取当前工作空间真实设备后按门锁、门磁与摄像头分类展示"}},
 		UsageGuide:         []string{"导入模板后绑定门锁和摄像头", "确认告警推送人", "进入项目管理继续发布"},
 		ImportGuide:        []string{"创建安防项目", "导入告警模块", "绑定设备与权限"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/security-home.json", Description: "安防首页配置"}, {Path: "src/pages/alarm-timeline.json", Description: "告警时间线配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 5,
 		RecommendedWidgets: 11,
 	},
@@ -526,10 +685,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "聚焦能源管理与用电分析，适合验收时展示趋势、排行和导出链路。",
 		PreviewHighlights:  []string{"能耗折线图", "设备排行柱状图", "峰谷分析卡片"},
 		Architecture:       []string{"数据采集规则", "统计分析聚合", "图表与导出模块"},
-		APIReferences:      []TemplateAPIItem{{Name: "能耗分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=energy_kwh", Description: "查询能耗分析"}, {Name: "报表导出", Method: "GET", Path: "/api/v1/data/export?format=xlsx", Description: "导出能耗报表"}},
+		APIReferences:      []TemplateAPIItem{{Name: "能耗分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=energy_kwh&sourceScope=real", Description: "查询真实能耗统计"}, {Name: "报表导出", Method: "GET", Path: "/api/v1/data/export?metricType=energy_kwh&sourceScope=real&format=xlsx", Description: "导出真实能耗数据报表"}},
 		UsageGuide:         []string{"绑定能耗计量设备", "检查导出规则", "发布前确认分析周期"},
 		ImportGuide:        []string{"导入模板后自动生成能耗看板", "检查导出格式", "继续前往应用打包"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/energy-dashboard.json", Description: "能源看板配置"}, {Path: "src/components/charts.json", Description: "图表组件预设"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 4,
 		RecommendedWidgets: 10,
 	},
@@ -552,10 +711,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "用于回家、离家、会客、睡眠等场景联动，是低代码工作台的典型模板。",
 		PreviewHighlights:  []string{"联动流程图", "执行日志", "触发器配置"},
 		Architecture:       []string{"Amis 交互面板", "设备动作编排", "执行日志服务"},
-		APIReferences:      []TemplateAPIItem{{Name: "场景执行记录", Method: "GET", Path: "/api/v1/baas/records?collectionId=scene", Description: "查询场景记录"}},
+		APIReferences:      []TemplateAPIItem{{Name: "场景列表", Method: "GET", Path: "/api/v1/scenes", Description: "查询当前工作空间场景定义"}, {Name: "场景执行记录", Method: "GET", Path: "/api/v1/scenes/:id/executions", Description: "替换场景 ID 后查询真实执行历史与动作回执"}},
 		UsageGuide:         []string{"导入模板后配置触发器", "绑定目标设备", "在预览页验证联动结果"},
 		ImportGuide:        []string{"导入基础联动流程", "检查默认场景参数", "按业务需要修改动作链"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/flows/scene-linkage.json", Description: "联动流程定义"}, {Path: "src/pages/scene-dashboard.json", Description: "场景控制首页"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 5,
 		RecommendedWidgets: 13,
 	},
@@ -578,10 +737,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "面向看护场景，整合老人房环境监测、异常提醒和紧急呼叫处理。",
 		PreviewHighlights:  []string{"异常提醒", "看护状态总览", "紧急呼叫按钮"},
 		Architecture:       []string{"传感器采集", "告警策略", "通知与响应回执"},
-		APIReferences:      []TemplateAPIItem{{Name: "预警指标", Method: "GET", Path: "/api/v1/data/analytics?metricType=pm25", Description: "查询环境预警指标"}},
+		APIReferences:      []TemplateAPIItem{{Name: "预警指标", Method: "GET", Path: "/api/v1/data/analytics?metricType=pm25&sourceScope=real", Description: "查询真实环境指标统计，未接入时返回空结果"}},
 		UsageGuide:         []string{"绑定传感器与呼叫设备", "配置看护阈值", "确认通知人"},
 		ImportGuide:        []string{"导入基础监测模板", "检查异常提醒规则", "生成看护首页"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/care-dashboard.json", Description: "看护看板配置"}, {Path: "src/config/alerts.json", Description: "异常提醒配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 4,
 		RecommendedWidgets: 9,
 	},
@@ -604,10 +763,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "适合别墅、多层住宅的统一分区控制，是展示复杂布局和设备总览的高价值模板。",
 		PreviewHighlights:  []string{"楼层导航", "区域卡片", "设备总览面板"},
 		Architecture:       []string{"楼层分区配置", "设备控制面板", "场景联动补充模块"},
-		APIReferences:      []TemplateAPIItem{{Name: "别墅设备列表", Method: "GET", Path: "/api/v1/devices?tenantCode=villa", Description: "查询别墅设备"}},
+		APIReferences:      []TemplateAPIItem{{Name: "分区设备列表", Method: "GET", Path: "/api/v1/devices?sourceScope=real", Description: "查询当前登录会话工作空间内的真实设备，不接受客户端指定租户"}},
 		UsageGuide:         []string{"完善楼层与区域命名", "补充设备标签", "继续进入可视化设计工具微调布局"},
 		ImportGuide:        []string{"导入楼层布局", "绑定分区设备", "生成总览与控制页面"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/floor-overview.json", Description: "楼层总览"}, {Path: "src/pages/zone-detail.json", Description: "区域详情面板"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 6,
 		RecommendedWidgets: 15,
 	},
@@ -630,10 +789,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "用于交付场景，重点展示模板导入、设备注册与初始化步骤，是模板导入能力的直接演示模板。",
 		PreviewHighlights:  []string{"初始化步骤条", "设备绑定清单", "交付状态总览"},
 		Architecture:       []string{"模板导入中心", "设备绑定表单", "初始化日志记录"},
-		APIReferences:      []TemplateAPIItem{{Name: "创建项目", Method: "POST", Path: "/api/v1/projects", Description: "导入模板后创建项目"}, {Name: "设备列表", Method: "GET", Path: "/api/v1/devices", Description: "读取待绑定设备"}},
+		APIReferences:      []TemplateAPIItem{{Name: "创建项目", Method: "POST", Path: "/api/v1/projects", Description: "创建当前工作空间应用项目"}, {Name: "设备列表", Method: "GET", Path: "/api/v1/devices?sourceScope=real", Description: "读取当前工作空间待绑定的真实设备"}},
 		UsageGuide:         []string{"用于演示模板导入闭环", "选择模板后自动创建项目", "继续在应用项目管理中跟进打包发布"},
 		ImportGuide:        []string{"创建交付项目", "绑定设备与工作空间", "生成初始化脚手架"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/onboarding.json", Description: "初始化引导页"}, {Path: "src/config/device-binding.json", Description: "设备绑定配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 3,
 		RecommendedWidgets: 8,
 	},
@@ -656,10 +815,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "聚焦长者看护场景，适合用于展示健康监护、环境安全与异常预警协同能力。",
 		PreviewHighlights:  []string{"健康总览卡", "活动趋势图", "异常提醒列表", "家属响应记录"},
 		Architecture:       []string{"环境采集规则", "异常预警规则", "家属通知与回执中心"},
-		APIReferences:      []TemplateAPIItem{{Name: "健康采集数据", Method: "GET", Path: "/api/v1/data/query?metricType=temperature", Description: "读取长者房环境采集数据"}, {Name: "异常分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=pm25", Description: "读取异常分析与预警聚合"}},
+		APIReferences:      []TemplateAPIItem{{Name: "健康采集数据", Method: "GET", Path: "/api/v1/data/query?metricType=temperature&sourceScope=real", Description: "读取真实环境采集数据"}, {Name: "异常分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=pm25&sourceScope=real", Description: "读取真实环境指标统计，未接入时返回空结果"}},
 		UsageGuide:         []string{"导入模板后先绑定老人房设备", "检查预警通知人配置", "再进入预览页核对提醒链路"},
 		ImportGuide:        []string{"创建健康监护项目", "补充环境与呼叫设备", "生成监护首页与预警看板"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/health-dashboard.json", Description: "健康监护首页"}, {Path: "src/config/care-alerts.json", Description: "监护预警配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 5,
 		RecommendedWidgets: 12,
 	},
@@ -682,10 +841,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "面向门禁与安防验收展示，适合把门锁、访客、摄像头与异常事件集中在一个看板中呈现。",
 		PreviewHighlights:  []string{"访客出入记录", "门锁状态卡", "异常开门告警", "抓拍联动摘要"},
 		Architecture:       []string{"门禁事件记录", "安防设备状态聚合", "抓拍与告警联动"},
-		APIReferences:      []TemplateAPIItem{{Name: "设备状态", Method: "GET", Path: "/api/v1/devices?category=安防", Description: "读取门禁与安防设备状态"}, {Name: "门禁事件", Method: "GET", Path: "/api/v1/data/query?sourceType=operation", Description: "读取门禁与访客日志"}},
+		APIReferences:      []TemplateAPIItem{{Name: "设备状态", Method: "GET", Path: "/api/v1/devices?sourceScope=real", Description: "读取当前工作空间真实设备后按门锁、门磁与摄像头分类展示"}, {Name: "安防告警数据", Method: "GET", Path: "/api/v1/data/query?sourceType=alert&sourceScope=real", Description: "读取已接入平台的真实安防告警，未接入时返回空结果"}},
 		UsageGuide:         []string{"导入模板后绑定门锁和门磁", "检查访客记录数据源", "进入分享页生成门禁看板链接"},
 		ImportGuide:        []string{"创建访客门禁项目", "导入记录与告警模块", "绑定摄像头与门锁设备"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/visitor-board.json", Description: "访客门禁首页"}, {Path: "src/config/access-rules.json", Description: "门禁规则配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 4,
 		RecommendedWidgets: 10,
 	},
@@ -708,10 +867,10 @@ var templateDefinitions = []templateDefinition{
 		Description:        "面向多房间环境监测和运营展示，适合将温湿度、空气质量和舒适度对比集中呈现在同一个看板。",
 		PreviewHighlights:  []string{"房间环境矩阵", "舒适度排行", "环境趋势曲线", "节能建议卡"},
 		Architecture:       []string{"房间环境聚合查询", "舒适度评分规则", "节能建议生成模块"},
-		APIReferences:      []TemplateAPIItem{{Name: "环境数据查询", Method: "GET", Path: "/api/v1/data/query?metricType=humidity", Description: "读取房间环境数据"}, {Name: "环境统计分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=temperature", Description: "读取房间统计与排行"}},
+		APIReferences:      []TemplateAPIItem{{Name: "环境数据查询", Method: "GET", Path: "/api/v1/data/query?metricType=humidity&sourceScope=real", Description: "读取真实房间环境数据"}, {Name: "环境统计分析", Method: "GET", Path: "/api/v1/data/analytics?metricType=temperature&sourceScope=real", Description: "读取真实房间统计与排行"}},
 		UsageGuide:         []string{"导入模板后确认房间分组", "检查环境指标映射", "按展示目标切换 Web 或 H5 版本"},
 		ImportGuide:        []string{"创建环境对比项目", "导入房间矩阵与排行模块", "完成后进入工作台微调视觉布局"},
-		ScaffoldFiles:      []TemplateScaffoldFile{{Path: "src/pages/room-environment.json", Description: "房间环境对比页"}, {Path: "src/config/environment-score.json", Description: "舒适度评分配置"}},
+		ScaffoldFiles:      templateScaffoldFiles(),
 		RecommendedModules: 5,
 		RecommendedWidgets: 11,
 	},

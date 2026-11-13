@@ -1,23 +1,59 @@
 import { request } from "../lib/request";
 import type {
   ApiResponse,
+  DeviceGatewayDiscoverResult,
+  DeviceGatewayEventItem,
+  DeviceGatewayItem,
   DeviceGatewayOverview,
   DeviceGatewayPayload,
+  DeviceGatewaySyncResult,
   DeviceModelItem,
   DeviceModelListParams,
   DeviceModelPayload,
   PaginatedList,
 } from "../types/api";
 
-export function getDeviceGatewayOverview() {
+export function getDeviceGatewayOverview(gatewayCode?: string) {
   return request
-    .get<ApiResponse<DeviceGatewayOverview>>("/device-gateway/overview")
+    .get<ApiResponse<DeviceGatewayOverview>>("/device-gateway/overview", { params: { gatewayCode } })
+    .then((response) => response.data.data);
+}
+
+export function createDeviceGateway(payload: DeviceGatewayPayload) {
+  return request
+    .post<ApiResponse<DeviceGatewayOverview>>("/device-gateway", payload)
+    .then((response) => response.data.data);
+}
+
+export function listDeviceGateways() {
+  return request
+    .get<ApiResponse<DeviceGatewayItem[]>>("/device-gateway")
     .then((response) => response.data.data);
 }
 
 export function updateDeviceGateway(gatewayId: number, payload: DeviceGatewayPayload) {
   return request
     .put<ApiResponse<DeviceGatewayOverview>>(`/device-gateway/${gatewayId}`, payload)
+    .then((response) => response.data.data);
+}
+
+export function listDeviceGatewayEvents(gatewayCode?: string, pageSize = 20) {
+  return request
+    .get<ApiResponse<DeviceGatewayEventItem[]>>("/device-gateway/events", {
+      params: { gatewayCode, pageSize },
+    })
+    .then((response) => response.data.data);
+}
+
+export function discoverDeviceGateway(gatewayCode: string) {
+  return request
+    .post<ApiResponse<DeviceGatewayDiscoverResult>>(`/device-gateway/${gatewayCode}/discover`)
+    .then((response) => response.data.data);
+}
+
+export function syncDeviceGateway(gatewayCode: string) {
+  return request
+    .post<ApiResponse<DeviceGatewaySyncResult>>(`/device-gateway/${gatewayCode}/sync`)
     .then((response) => response.data.data);
 }
 

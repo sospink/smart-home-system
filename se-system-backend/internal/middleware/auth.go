@@ -34,7 +34,7 @@ func AuthMiddleware(authService *service.AuthService) gin.HandlerFunc {
 			return
 		}
 
-		claims, err := authService.ParseAccessToken(parts[1])
+		claims, err := authService.ParseAccessToken(c.Request.Context(), parts[1])
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"message": err.Error(),

@@ -10,14 +10,16 @@ import {
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useQuery } from "@tanstack/react-query";
-import { App, Button, Descriptions, Empty, Segmented, Space, Tag, Typography } from "antd";
+import { Alert, App, Button, Descriptions, Empty, Segmented, Space, Tag, Typography } from "antd";
 import { useMemo, useState } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { copyTextToClipboard } from "../../lib/clipboard";
 import {
   exportBaaSDeployProfile,
   getBaaSDeployProfiles,
 } from "../../services/baas";
+import { getRequestErrorDescription } from "../../lib/request";
 import type { BaaSDeployProfile } from "../../types/api";
 
 function downloadBlob(blob: Blob, filename: string) {
@@ -47,12 +49,13 @@ export function BaaSDeployPage() {
   }, [deployQuery.data, target]);
 
   const handleCopy = async (value: string, successText: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    const copied = await copyTextToClipboard(value);
+    if (copied) {
       message.success(successText);
-    } catch {
-      message.error("复制失败，请稍后重试");
+      return;
     }
+
+    message.error("复制失败，请手动选择内容");
   };
 
   const handleExport = async (type: "compose" | "env") => {
@@ -65,19 +68,34 @@ export function BaaSDeployPage() {
       const filename = type === "compose" ? `baas-${target}-compose.yaml` : `baas-${target}.env`;
       downloadBlob(response.data, filename);
       message.success(`导出${type === "compose" ? "Compose" : "环境变量"}文件成功`);
-    } catch {
-      message.error("导出部署文件失败");
+    } catch (error) {
+      message.error(getRequestErrorDescription(error, "导出部署文件失败"));
     }
   };
 
   return (
-    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+    <Space
+      className="baas-deploy-page"
+      direction="vertical"
+      size={16}
+      style={{ width: "100%" }}
+    >
       <div className="table-summary">
         <StatisticCard statistic={{ title: "本地服务数", value: deployQuery.data?.local.services.length ?? 0, suffix: "项" }} />
         <StatisticCard statistic={{ title: "云端服务数", value: deployQuery.data?.cloud.services.length ?? 0, suffix: "项" }} />
-        <StatisticCard statistic={{ title: "数据库容量", value: `${profile?.database_capacity_gb ?? 10} GB` }} />
-        <StatisticCard statistic={{ title: "对象存储容量", value: `${profile?.object_storage_capacity_gb ?? 50} GB` }} />
+        <StatisticCard statistic={{ title: "数据库容量", value: profile ? `${profile.database_capacity_gb} GB` : "-" }} />
+        <StatisticCard statistic={{ title: "对象存储容量", value: profile ? `${profile.object_storage_capacity_gb} GB` : "-" }} />
       </div>
+
+      {deployQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="部署方案加载失败"
+          description={getRequestErrorDescription(deployQuery.error, "当前无法获取 BaaS 本地部署方案，请稍后重试。")}
+          action={<Button onClick={() => void deployQuery.refetch()}>重新加载</Button>}
+        />
+      ) : null}
 
       <ProCard
         title="部署目标切换"
@@ -101,24 +119,25 @@ export function BaaSDeployPage() {
         }
       >
         {!profile ? (
-          <Empty description="当前未获取到本地部署方案，请稍后刷新重试。" />
+          <Empty description={deployQuery.isLoading ? "部署方案加载中" : "当前未获取到部署方案"} />
         ) : (
           <Space direction="vertical" size={16} style={{ width: "100%" }}>
             <Descriptions
+              className="baas-deploy-profile"
               bordered
               size="small"
               column={2}
               items={[
                 { key: "name", label: "部署方案", children: <HorizontalText value={profile.name} strong /> },
                 { key: "target", label: "部署目标", children: <Tag color={target === "local" ? "gold" : "blue"}>{target === "local" ? "本地化部署" : "云端部署"}</Tag> },
-                { key: "desc", label: "适用说明", children: <HorizontalText value={profile.description} maxWidth={460} /> },
-                { key: "command", label: "启动命令", children: <HorizontalText value={profile.start_command} copyable maxWidth={460} /> },
+                { key: "desc", label: "适用说明", span: 2, children: <HorizontalText value={profile.description} /> },
+                { key: "command", label: "启动命令", span: 2, children: <HorizontalText value={profile.start_command} copyable /> },
                 { key: "timeout", label: "云函数时限", children: <HorizontalText value={`${profile.max_function_timeout_seconds} 秒`} /> },
                 { key: "capacity", label: "容量指标", children: <HorizontalText value={`数据库 ${profile.database_capacity_gb}GB / 对象存储 ${profile.object_storage_capacity_gb}GB`} /> },
               ]}
             />
 
-            <ProCard split="vertical" gutter={16}>
+            <ProCard className="baas-deploy-split" split="vertical" gutter={16}>
               <ProCard title="部署步骤" colSpan="34%">
                 <ol className="baas-step-list">
                   {profile.steps.map((step) => (
@@ -158,7 +177,7 @@ export function BaaSDeployPage() {
               </ProCard>
             </ProCard>
 
-            <ProCard split="vertical" gutter={16}>
+            <ProCard className="baas-deploy-split" split="vertical" gutter={16}>
               <ProCard title="环境变量清单" colSpan="52%">
                 <ProTable
                   rowKey="key"

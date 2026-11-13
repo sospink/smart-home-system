@@ -1,5 +1,4 @@
 import {
-  EyeOutlined,
   RightOutlined,
   SearchOutlined,
 } from '@ant-design/icons'
@@ -7,7 +6,6 @@ import {
   ProCard,
   ProFormSelect,
   ProFormText,
-  QueryFilter,
   StatisticCard,
 } from '@ant-design/pro-components'
 import {
@@ -16,17 +14,14 @@ import {
   Avatar,
   Badge,
   Button,
-  Card,
   Cascader,
   Checkbox,
   Collapse,
   DatePicker,
   Descriptions,
-  Drawer,
   Empty,
   Input,
   InputNumber,
-  List,
   Progress,
   Radio,
   Rate,
@@ -46,13 +41,15 @@ import {
   TreeSelect,
   Typography,
 } from 'antd'
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { StandardFilterCard } from '../../components/common/standard-filter-card'
 import {
   paletteItems,
   type EditorComponentType,
 } from '../../features/ide/component-palette'
+import { useActiveProjectStore } from '../../stores/active-project-store'
 
 type UIShowcaseCategory = '基础交互' | '表单录入' | '数据展示' | '反馈提示' | '导航布局'
 
@@ -98,6 +95,21 @@ interface UIShowcaseItem {
   preview: UIShowcasePreviewKey
   relatedBlockType: EditorComponentType
   keywords: string[]
+}
+
+const dataSourceNameMap: Record<EditorComponentType, string> = {
+  'device-stat': '设备运行统计',
+  'scene-action': '场景与联动',
+  'alert-list': '告警与事件',
+  'environment-chart': '环境采集数据',
+  'device-grid': '设备与状态',
+  'energy-gauge': '能耗统计数据',
+  'light-control': '灯光设备',
+  'climate-control': '空调设备',
+  'curtain-control': '窗帘设备',
+  'sensor-status': '传感器数据',
+  'door-lock': '门锁设备',
+  'camera-feed': '摄像头设备',
 }
 
 const cascaderOptions = [
@@ -588,10 +600,10 @@ function renderComponentPreview(preview: UIShowcasePreviewKey) {
 
 export function ComponentLibraryPage() {
   const navigate = useNavigate()
+  const activeProjectId = useActiveProjectStore((state) => state.activeProjectId)
   const [keyword, setKeyword] = useState('')
   const [category, setCategory] = useState<UIShowcaseCategory | ''>('')
   const [activeKey, setActiveKey] = useState(uiShowcaseItems[0]?.key ?? 'button')
-  const [detailVisible, setDetailVisible] = useState(false)
 
   const categories = useMemo(
     () => Array.from(new Set(uiShowcaseItems.map((item) => item.category))),
@@ -611,12 +623,6 @@ export function ComponentLibraryPage() {
     })
   }, [category, keyword])
 
-  useEffect(() => {
-    if (filteredItems.length > 0 && !filteredItems.some((item) => item.key === activeKey)) {
-      setActiveKey(filteredItems[0].key)
-    }
-  }, [activeKey, filteredItems])
-
   const selectedItem = useMemo(
     () => filteredItems.find((item) => item.key === activeKey) ?? uiShowcaseItems.find((item) => item.key === activeKey) ?? filteredItems[0] ?? uiShowcaseItems[0],
     [activeKey, filteredItems],
@@ -626,6 +632,7 @@ export function ComponentLibraryPage() {
     () => Array.from(new Set(paletteItems.map((item) => item.category))).length,
     [],
   )
+  const editorPath = activeProjectId ? `/ide/editor?projectId=${activeProjectId}` : '/ide/editor'
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -643,15 +650,7 @@ export function ComponentLibraryPage() {
         />
       </div>
 
-      <Alert
-        showIcon
-        type="info"
-        message="组件库支持关键字检索、分类筛选、Card 网格浏览与低代码配置跳转"
-        description="页面内已按 Card 形式集中展示常用 UI 组件，可直接查看按钮、输入框、开关、滑块、图表等示例，并跳转到低代码编辑器继续配置。"
-      />
-
-      <ProCard title="组件筛选" extra={<Tag color="processing">产品库浏览模式</Tag>}>
-        <QueryFilter defaultCollapsed={false} submitter={false} collapsed={false}>
+      <StandardFilterCard title="组件筛选" showActions={false}>
           <ProFormText
             name="keyword"
             label="关键字"
@@ -672,111 +671,126 @@ export function ComponentLibraryPage() {
               onChange: (value) => setCategory((value as UIShowcaseCategory | undefined) ?? ''),
             }}
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
-      <ProCard title={`常用 UI 组件卡片墙（${filteredItems.length}）`} extra={<Tag color="cyan">全部组件以 Card 网格展示</Tag>}>
+      <ProCard title={`常用 UI 组件（${filteredItems.length}）`} bodyStyle={{ padding: 0 }}>
         {filteredItems.length > 0 ? (
-          <List
-            grid={{ gutter: 16, column: 4 }}
-            dataSource={filteredItems}
-            renderItem={(item) => (
-              <List.Item>
-                <Card
-                  size="small"
-                  title={item.name}
-                  extra={<Tag color={item.key === selectedItem?.key ? 'processing' : 'default'}>{item.category}</Tag>}
-                  styles={{ body: { minHeight: 250 } }}
-                  actions={[
-                    <Button
-                      key="view"
-                      type="link"
-                      size="small"
-                      icon={<EyeOutlined />}
-                      onClick={() => {
-                        setActiveKey(item.key)
-                        setDetailVisible(true)
-                      }}
-                    >
-                      查看示例
-                    </Button>,
-                    <Button
-                      key="open"
-                      type="link"
-                      size="small"
-                      icon={<RightOutlined />}
-                      onClick={() => navigate('/ide/editor')}
-                    >
-                      打开低代码编辑器
-                    </Button>,
-                  ]}
-                >
-                  <Space direction="vertical" size={12} style={{ width: '100%' }}>
-                    <Typography.Text type="secondary">{item.summary}</Typography.Text>
-                    <div
-                      style={{ minHeight: 104, display: 'flex', alignItems: 'center', cursor: 'pointer' }}
-                      onClick={() => {
-                        setActiveKey(item.key)
-                        setDetailVisible(true)
-                      }}
-                    >
-                      {renderComponentPreview(item.preview)}
-                    </div>
-                    <Space wrap>
-                      {item.keywords.slice(0, 2).map((entry) => (
-                        <Tag key={entry}>{entry}</Tag>
+          <div className="component-doc-layout">
+            <aside className="component-doc-nav">
+              {categories.map((group) => {
+                const groupItems = filteredItems.filter((item) => item.category === group)
+                if (groupItems.length === 0) {
+                  return null
+                }
+
+                return (
+                  <div className="component-doc-nav__group" key={group}>
+                    <Typography.Text type="secondary" className="component-doc-nav__title">
+                      {group}
+                    </Typography.Text>
+                    <div className="component-doc-nav__items">
+                      {groupItems.map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          className={`component-doc-nav__item${item.key === selectedItem?.key ? ' component-doc-nav__item--active' : ''}`}
+                          onClick={() => setActiveKey(item.key)}
+                        >
+                          <span>{item.name}</span>
+                        </button>
                       ))}
+                    </div>
+                  </div>
+                )
+              })}
+            </aside>
+
+            {selectedItem ? (
+              <section className="component-doc-content">
+                <div className="component-doc-content__header">
+                  <div>
+                    <Space wrap size={[8, 8]}>
+                      <Typography.Title level={3} style={{ margin: 0 }}>
+                        {selectedItem.name}
+                      </Typography.Title>
+                      <Tag color="processing">{selectedItem.category}</Tag>
                     </Space>
-                  </Space>
-                </Card>
-              </List.Item>
+                    <Typography.Paragraph type="secondary" style={{ margin: '8px 0 0' }}>
+                      {selectedItem.summary}
+                    </Typography.Paragraph>
+                  </div>
+                  <Button type="primary" icon={<RightOutlined />} onClick={() => navigate(editorPath)}>
+                    进入低代码编辑器
+                  </Button>
+                </div>
+
+                <ProCard title="组件示例" headerBordered className="component-doc-demo-card">
+                  <div className="component-doc-demo-stage">
+                    {renderComponentPreview(selectedItem.preview)}
+                  </div>
+                </ProCard>
+
+                <ProCard title="使用配置" headerBordered>
+                  <Descriptions
+                    column={2}
+                    size="small"
+                    items={[
+                      {
+                        key: 'component',
+                        label: '关联业务组件',
+                        children: paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.name ?? selectedItem.relatedBlockType,
+                      },
+                      {
+                        key: 'api',
+                        label: '数据来源',
+                        children: dataSourceNameMap[selectedItem.relatedBlockType],
+                      },
+                      {
+                        key: 'interaction',
+                        label: '默认交互',
+                        children: paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.defaultInteractionLabel ?? '--',
+                      },
+                      {
+                        key: 'keywords',
+                        label: '组件标签',
+                        children: (
+                          <Space wrap>
+                            {selectedItem.keywords.map((entry) => (
+                              <Tag key={entry}>{entry}</Tag>
+                            ))}
+                          </Space>
+                        ),
+                      },
+                    ]}
+                  />
+                </ProCard>
+
+                <ProCard title="同类组件" headerBordered>
+                  <div className="component-doc-related-grid">
+                    {filteredItems
+                      .filter((item) => item.category === selectedItem.category)
+                      .map((item) => (
+                        <button
+                          key={item.key}
+                          type="button"
+                          className={`component-doc-related-card${item.key === selectedItem.key ? ' component-doc-related-card--active' : ''}`}
+                          onClick={() => setActiveKey(item.key)}
+                        >
+                          <Typography.Text strong>{item.name}</Typography.Text>
+                          <Typography.Text type="secondary">{item.summary}</Typography.Text>
+                        </button>
+                      ))}
+                  </div>
+                </ProCard>
+              </section>
+            ) : (
+              <Empty description="暂无可预览组件" />
             )}
-          />
+          </div>
         ) : (
           <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前筛选条件下无匹配组件" />
         )}
       </ProCard>
-
-      <Drawer
-        title={selectedItem ? `${selectedItem.name} 组件详情` : '组件详情'}
-        width={560}
-        open={detailVisible}
-        onClose={() => setDetailVisible(false)}
-      >
-        {selectedItem ? (
-          <Space direction="vertical" size={16} style={{ width: '100%' }}>
-            <Space wrap size={[8, 8]}>
-              <Tag color="blue">{selectedItem.name}</Tag>
-              <Tag color="processing">{selectedItem.category}</Tag>
-              <Tag color="gold">
-                关联低代码组件：{paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.name ?? selectedItem.relatedBlockType}
-              </Tag>
-            </Space>
-            <Typography.Text type="secondary">{selectedItem.summary}</Typography.Text>
-            <Card size="small" title="当前组件示例" bordered={false} style={{ background: '#fafcff' }}>
-              {renderComponentPreview(selectedItem.preview)}
-            </Card>
-            <Space direction="vertical" size={8} style={{ width: '100%' }}>
-              <Typography.Text code>
-                {paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.defaultApiBinding ?? '--'}
-              </Typography.Text>
-              <Typography.Text>
-                默认交互：{paletteItems.find((item) => item.type === selectedItem.relatedBlockType)?.defaultInteractionLabel ?? '--'}
-              </Typography.Text>
-            </Space>
-            <Space wrap>
-              <Button type="primary" icon={<RightOutlined />} onClick={() => navigate('/ide/editor')}>
-                打开低代码编辑器
-              </Button>
-              <Button icon={<EyeOutlined />} onClick={() => navigate('/ide/preview')}>
-                打开实时预览页
-              </Button>
-            </Space>
-          </Space>
-        ) : (
-          <Empty description="暂无可预览组件" />
-        )}
-      </Drawer>
     </Space>
   )
 }

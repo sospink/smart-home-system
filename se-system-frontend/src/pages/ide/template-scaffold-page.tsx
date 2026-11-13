@@ -7,9 +7,10 @@ import {
   StatisticCard,
 } from '@ant-design/pro-components'
 import { useMutation, useQuery } from '@tanstack/react-query'
-import { Alert, App, Descriptions, Empty, List, Space, Tag, Typography } from 'antd'
-import { useMemo, useState } from 'react'
+import { Alert, App, Descriptions, Empty, Form, List, Space, Tag, Typography } from 'antd'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 
+import { getPlatformConnectivitySnapshot, subscribePlatformConnectivity } from '../../lib/platform-connectivity'
 import {
   getRequestErrorDescription,
   getRequestErrorMessage,
@@ -18,22 +19,52 @@ import { generateTemplateScaffold, getTemplateDetail, listTemplateScaffoldOption
 
 export function TemplateScaffoldPage() {
   const { message } = App.useApp()
+  const [form] = Form.useForm()
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  )
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable
   const optionsQuery = useQuery({
     queryKey: ['template-scaffold-options'],
     queryFn: listTemplateScaffoldOptions,
+    enabled: platformReachable,
   })
 
-  const initialTemplateCode = optionsQuery.data?.items[0]?.code
+  const optionsUnavailable = !platformReachable || optionsQuery.isError
+  const optionsData = optionsUnavailable ? undefined : optionsQuery.data
+  const initialTemplateCode = optionsData?.items[0]?.code
   const [selectedTemplateCode, setSelectedTemplateCode] = useState<string>('')
   const effectiveTemplateCode = selectedTemplateCode || initialTemplateCode || ''
 
   const detailQuery = useQuery({
     queryKey: ['template-scaffold-detail', effectiveTemplateCode],
     queryFn: () => getTemplateDetail(effectiveTemplateCode),
-    enabled: Boolean(effectiveTemplateCode),
+    enabled: platformReachable && Boolean(effectiveTemplateCode),
   })
 
-  const activeTemplate = useMemo(() => detailQuery.data, [detailQuery.data])
+  const detailUnavailable = !platformReachable || detailQuery.isError
+  const activeTemplate = useMemo(
+    () => (detailUnavailable ? undefined : detailQuery.data),
+    [detailQuery.data, detailUnavailable],
+  )
+  const generateUnavailable = optionsUnavailable || detailUnavailable || !optionsData || !activeTemplate || optionsQuery.isFetching || detailQuery.isFetching
+  const targetTypeOptions = (activeTemplate?.target_types ?? ['Web']).map((item) => ({
+    label: item,
+    value: item,
+  }))
+
+  useEffect(() => {
+    if (!effectiveTemplateCode) {
+      return
+    }
+
+    form.setFieldsValue({
+      template_code: effectiveTemplateCode,
+      target_type: activeTemplate?.target_types[0] ?? 'Web',
+    })
+  }, [activeTemplate, effectiveTemplateCode, form])
 
   const generateMutation = useMutation({
     mutationFn: generateTemplateScaffold,
@@ -53,7 +84,7 @@ export function TemplateScaffoldPage() {
       message.error(getRequestErrorMessage(error, '模板脚手架导出失败，请检查导出参数')),
   })
 
-  if (!optionsQuery.isLoading && !optionsQuery.isError && !optionsQuery.data?.items.length) {
+  if (!optionsUnavailable && !optionsQuery.isLoading && !optionsData?.items.length) {
     return <Empty description="当前没有可导出的模板脚手架" />
   }
 
@@ -84,75 +115,91 @@ export function TemplateScaffoldPage() {
       ) : null}
 
       <div className="table-summary">
-        <StatisticCard statistic={{ title: '模板数量', value: optionsQuery.data?.total ?? 0, suffix: '个' }} />
+        <StatisticCard statistic={{ title: '模板数量', value: optionsData ? optionsData.total : '-', suffix: '个' }} />
         <StatisticCard statistic={{ title: '导出格式', value: 'ZIP' }} />
         <StatisticCard statistic={{ title: '脚手架范围', value: '页面 / 配置 / 组件目录' }} />
-        <StatisticCard statistic={{ title: '脚手架能力', value: activeTemplate ? activeTemplate.scaffold_files.length : 0, suffix: '项' }} />
+        <StatisticCard statistic={{ title: '脚手架能力', value: activeTemplate ? activeTemplate.scaffold_files.length : '-', suffix: '项' }} />
       </div>
 
       <ProCard title="脚手架工具说明">
-        当前页面可基于模板导出项目结构、默认页面配置与演示数据，用于快速生成新项目骨架。
+        当前页面可基于模板导出项目结构、默认页面配置与组件目录，用于快速生成新项目骨架。
       </ProCard>
 
       <div className="template-detail-grid">
         <ProCard title="导出配置">
-          <ProForm
-            submitter={{ searchConfig: { submitText: '生成脚手架压缩包' } }}
-            initialValues={{
-              template_code: initialTemplateCode,
-              target_type: optionsQuery.data?.items[0]?.target_types[0] ?? 'Web',
-              package_manager: 'pnpm',
-              include_readme: true,
-              include_mock_data: true,
-            }}
-            onValuesChange={(values: { template_code?: string }) => {
-              if (values.template_code) {
-                setSelectedTemplateCode(values.template_code)
-              }
-            }}
-            onFinish={async (values) => {
-              await generateMutation.mutateAsync({
-                template_code: values.template_code,
-                project_name: values.project_name,
-                project_code: values.project_code,
-                target_type: values.target_type,
-                package_manager: values.package_manager,
-                include_readme: values.include_readme,
-                include_mock_data: values.include_mock_data,
-              })
-              return true
-            }}
-          >
-            <ProFormSelect
-              name="template_code"
-              label="模板"
-              options={(optionsQuery.data?.items ?? []).map((item) => ({
-                label: `${item.name}（${item.category}）`,
-                value: item.code,
-              }))}
-            />
-            <ProFormText name="project_name" label="项目名称" rules={[{ required: true }]} />
-            <ProFormText name="project_code" label="项目编码" rules={[{ required: true }]} />
-            <ProFormSelect
-              name="target_type"
-              label="目标端"
-              options={[
-                { label: 'Web', value: 'Web' },
-                { label: 'H5', value: 'H5' },
-              ]}
-            />
-            <ProFormSelect
-              name="package_manager"
-              label="包管理器"
-              options={[
-                { label: 'pnpm', value: 'pnpm' },
-                { label: 'npm', value: 'npm' },
-                { label: 'yarn', value: 'yarn' },
-              ]}
-            />
-            <ProFormSwitch name="include_readme" label="包含 README" />
-            <ProFormSwitch name="include_mock_data" label="包含演示数据" />
-          </ProForm>
+          {initialTemplateCode ? (
+            <ProForm
+              form={form}
+              submitter={{
+                searchConfig: { submitText: '生成脚手架压缩包' },
+                submitButtonProps: { disabled: generateUnavailable, loading: generateMutation.isPending },
+              }}
+              initialValues={{
+                template_code: initialTemplateCode,
+                target_type: optionsData?.items[0]?.target_types[0] ?? 'Web',
+                package_manager: 'pnpm',
+                include_readme: true,
+                include_mock_data: false,
+              }}
+              onValuesChange={(values: { template_code?: string }) => {
+                if (values.template_code) {
+                  setSelectedTemplateCode(values.template_code)
+                  const nextTemplate = optionsData?.items.find((item) => item.code === values.template_code)
+                  form.setFieldValue('target_type', nextTemplate?.target_types[0] ?? 'Web')
+                }
+              }}
+              onFinish={async (values) => {
+                if (generateUnavailable) {
+                  message.warning('平台服务暂不可达，当前无法生成脚手架')
+                  return false
+                }
+                await generateMutation.mutateAsync({
+                  template_code: values.template_code,
+                  project_name: values.project_name,
+                  project_code: values.project_code,
+                  target_type: values.target_type,
+                  package_manager: values.package_manager,
+                  include_readme: values.include_readme,
+                  include_mock_data: values.include_mock_data,
+                })
+                return true
+              }}
+            >
+              <ProFormSelect
+                name="template_code"
+                label="模板"
+                options={(optionsData?.items ?? []).map((item) => ({
+                  label: `${item.name}（${item.category}）`,
+                  value: item.code,
+                }))}
+                fieldProps={{ disabled: generateUnavailable }}
+              />
+              <ProFormText name="project_name" label="项目名称" rules={[{ required: true }]} />
+              <ProFormText name="project_code" label="项目编码" rules={[{ required: true }]} />
+              <ProFormSelect
+                name="target_type"
+                label="目标端"
+                options={targetTypeOptions}
+              />
+              <ProFormSelect
+                name="package_manager"
+                label="包管理器"
+                options={[
+                  { label: 'pnpm', value: 'pnpm' },
+                  { label: 'npm', value: 'npm' },
+                  { label: 'yarn', value: 'yarn' },
+                ]}
+              />
+              <ProFormSwitch name="include_readme" label="包含 README" />
+              <ProFormSwitch
+                name="include_mock_data"
+                label="包含示例数据"
+                tooltip="默认关闭；开启后仅生成带样例标识的本地预览数据，不代表真实设备或业务结果。"
+              />
+            </ProForm>
+          ) : (
+            <Empty description={optionsUnavailable ? '平台服务暂不可达，正在等待自动恢复' : '脚手架导出配置加载中'} />
+          )}
         </ProCard>
 
         <ProCard title="模板预览">
@@ -179,7 +226,7 @@ export function TemplateScaffoldPage() {
               </Typography.Paragraph>
             </Space>
           ) : (
-            <Empty description="请选择模板后查看脚手架预览" />
+            <Empty description={detailUnavailable ? '平台服务暂不可达，正在等待自动恢复' : '请选择模板后查看脚手架预览'} />
           )}
         </ProCard>
       </div>
@@ -188,11 +235,20 @@ export function TemplateScaffoldPage() {
         <ProCard title="目录预览">
           <List
             dataSource={activeTemplate?.scaffold_files ?? []}
-            locale={{ emptyText: detailQuery.isLoading ? '脚手架目录加载中' : '当前模板暂无目录预览' }}
+            locale={{ emptyText: detailUnavailable ? '平台服务暂不可达，正在等待自动恢复' : detailQuery.isLoading ? '脚手架目录加载中' : '当前模板暂无目录预览' }}
             renderItem={(item) => (
               <List.Item>
                 <Descriptions column={1} size="small" colon={false}>
-                  <Descriptions.Item label="文件路径">{item.path}</Descriptions.Item>
+                  <Descriptions.Item label="文件路径">
+                    <Space size={8} wrap>
+                      <Typography.Text code>{item.path}</Typography.Text>
+                      {item.path === 'README.md' || item.path === 'mock/template-data.json' ? (
+                        <Tag color="warning">按开关生成</Tag>
+                      ) : (
+                        <Tag color="success">基础文件</Tag>
+                      )}
+                    </Space>
+                  </Descriptions.Item>
                   <Descriptions.Item label="说明">{item.description}</Descriptions.Item>
                 </Descriptions>
               </List.Item>
@@ -203,7 +259,7 @@ export function TemplateScaffoldPage() {
         <ProCard title="使用建议">
           <List
             dataSource={activeTemplate?.usage_guide ?? []}
-            locale={{ emptyText: detailQuery.isLoading ? '使用建议加载中' : '当前模板暂无使用建议' }}
+            locale={{ emptyText: detailUnavailable ? '平台服务暂不可达，正在等待自动恢复' : detailQuery.isLoading ? '使用建议加载中' : '当前模板暂无使用建议' }}
             renderItem={(item) => <List.Item>{item}</List.Item>}
           />
         </ProCard>

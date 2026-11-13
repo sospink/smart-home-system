@@ -205,6 +205,15 @@ export type RequestDataPondItemType = {
   dataPondRequestConfig: RequestConfigType
 }
 
+// GoView 平台数据源配置，保存到画布 JSON 中但不保存 Token 或敏感 Header。
+export type PlatformDataSourceConfigType = {
+  enabled: boolean
+  sourceCode?: string
+  params?: Record<string, string | number | undefined>
+  mapping?: string
+  refreshInterval?: number
+}
+
 // 全局的图表请求配置
 export interface RequestGlobalConfigType extends RequestPublicConfigType {
   // 组件定制轮询时间
@@ -219,6 +228,8 @@ export interface RequestGlobalConfigType extends RequestPublicConfigType {
 export interface RequestConfigType extends RequestPublicConfigType {
   // 所选全局数据池的对应 id
   requestDataPondId?: string
+  // 主平台托管数据源，优先于原生任意 HTTP 配置
+  platformDataSource?: PlatformDataSourceConfigType
   // 组件定制轮询时间
   requestInterval?: number
   // 获取数据的方式

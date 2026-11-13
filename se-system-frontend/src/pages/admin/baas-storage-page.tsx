@@ -8,21 +8,27 @@ import {
   ProFormSelect,
   ProFormText,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { App, Button, Space, Tag, Upload } from "antd";
-import { useState } from "react";
+import { Alert, App, Button, Empty, Space, Tag, Upload } from "antd";
+import { useState, useSyncExternalStore } from "react";
 import type { UploadProps } from "antd";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
+import { hasPermission } from "../../lib/permissions";
 import {
   deleteBaaSFile,
   downloadBaaSFile,
   listBaaSFiles,
   uploadBaaSFile,
 } from "../../services/baas";
+import { getRequestErrorDescription } from "../../lib/request";
 import { useAuthStore } from "../../stores/auth-store";
 import type { BaaSObjectFileItem } from "../../types/api";
 
@@ -74,6 +80,12 @@ export function BaaSStoragePage() {
   const { message } = App.useApp();
   const queryClient = useQueryClient();
   const currentUser = useAuthStore((state) => state.user);
+  const canManageBaaS = hasPermission(currentUser, "baas.manage");
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
   const [filters, setFilters] = useState(initialFilters);
   const [pagination, setPagination] = useState<PaginationState>({
     current: 1,
@@ -89,6 +101,7 @@ export function BaaSStoragePage() {
         keyword: filters.keyword,
         category: filters.category,
       }),
+    enabled: connectivity.browserOnline && connectivity.backendReachable,
   });
 
   const deleteMutation = useMutation({
@@ -98,7 +111,7 @@ export function BaaSStoragePage() {
       void queryClient.invalidateQueries({ queryKey: ["baas-files"] });
       void queryClient.invalidateQueries({ queryKey: ["baas-summary"] });
     },
-    onError: () => message.error("删除对象存储文件失败"),
+    onError: (error) => message.error(getRequestErrorDescription(error, "删除对象存储文件失败")),
   });
 
   const uploadProps: UploadProps = {
@@ -114,7 +127,7 @@ export function BaaSStoragePage() {
         void queryClient.invalidateQueries({ queryKey: ["baas-summary"] });
         onSuccess?.("ok");
       } catch (error) {
-        message.error("上传对象存储文件失败");
+        message.error(getRequestErrorDescription(error, "上传对象存储文件失败"));
         onError?.(error as Error);
       }
     },
@@ -130,44 +143,87 @@ export function BaaSStoragePage() {
       link.click();
       window.URL.revokeObjectURL(blobUrl);
       message.success("下载对象存储文件成功");
-    } catch {
-      message.error("下载对象存储文件失败");
+    } catch (error) {
+      message.error(getRequestErrorDescription(error, "下载对象存储文件失败"));
     }
   };
 
-  const summary = filesQuery.data?.summary;
+  const filesUnavailable =
+    !connectivity.browserOnline ||
+    !connectivity.backendReachable ||
+    filesQuery.isError;
+  const summary = filesUnavailable ? undefined : filesQuery.data?.summary;
+  const storageUnavailable = summary?.storage_available === false;
+  const storageServiceDisabled = filesQuery.isLoading || filesUnavailable || storageUnavailable || !filesQuery.data;
+  const storageWriteActionsDisabled = storageServiceDisabled || !canManageBaaS;
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
       <div className="table-summary">
-        <StatisticCard statistic={{ title: "文件总数", value: summary?.file_count ?? 0, suffix: "个" }} />
+        <StatisticCard statistic={{ title: "文件总数", value: summary?.file_count ?? "-", suffix: "个" }} />
         <StatisticCard
           statistic={{
             title: "已用容量",
-            value: formatStorage(summary?.used_storage_bytes ?? 0),
+            value: summary ? formatStorage(summary.used_storage_bytes) : "-",
           }}
         />
-        <StatisticCard statistic={{ title: "存储上限", value: `${summary?.object_storage_capacity_gb ?? 50}GB` }} />
+        <StatisticCard statistic={{ title: "存储上限", value: summary ? `${summary.object_storage_capacity_gb}GB` : "-" }} />
         <StatisticCard
           statistic={{
-            title: "支持文件类型",
-            value: "图片 / 音视频 / 文档",
+            title: "存储服务",
+            value: filesUnavailable ? "状态未知" : filesQuery.isLoading ? "检查中" : summary?.storage_available ? "可用" : "异常",
+            description: "MinIO",
           }}
         />
       </div>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          submitter={{ searchConfig: { submitText: "文件筛选", resetText: "重置条件" } }}
-          onFinish={async (values) => {
+      {filesQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="对象存储文件加载失败"
+          description={getRequestErrorDescription(filesQuery.error, "当前无法获取对象存储文件，请稍后重试。")}
+          action={<Button onClick={() => void filesQuery.refetch()}>重试</Button>}
+        />
+      ) : null}
+
+      {storageUnavailable ? (
+        <Alert
+          showIcon
+          type="warning"
+          message="MinIO 当前不可用"
+          description={`${summary.storage_status_message}。文件元数据仍可查看，上传、下载和删除将在服务恢复后可用。`}
+          action={<Button onClick={() => void filesQuery.refetch()}>重新检查</Button>}
+        />
+      ) : null}
+
+      {!canManageBaaS ? (
+        <Alert
+          showIcon
+          type="info"
+          message="当前为只读访问"
+          description="当前账号可查看和下载文件；上传、删除需要 BaaS 管理权限。"
+        />
+      ) : null}
+
+      <ProCard title="当前工作空间">
+        <Space size={8} wrap>
+          <Tag>{currentUser?.workspace_name ?? "未选择工作空间"}</Tag>
+          {currentUser?.tenant_code ? <Tag color="blue">租户：{currentUser.tenant_code}</Tag> : null}
+          <Tag color="green">文件上传、下载、删除均按当前工作空间隔离</Tag>
+        </Space>
+      </ProCard>
+
+      <StandardFilterCard
+        title="文件筛选"
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
               category: values.category ?? "",
             });
             setPagination((current) => ({ ...current, current: 1 }));
-          }}
-        >
+        }}
+      >
           <ProFormText name="keyword" label="关键字" placeholder="文件名称 / 上传人" />
           <ProFormSelect
             name="category"
@@ -181,14 +237,13 @@ export function BaaSStoragePage() {
             }}
             fieldProps={{ allowClear: true }}
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProCard
         title="对象存储文件列表"
         extra={
-          <Upload {...uploadProps}>
-            <Button type="primary" icon={<UploadOutlined />}>
+          <Upload {...uploadProps} disabled={storageWriteActionsDisabled}>
+            <Button type="primary" icon={<UploadOutlined />} disabled={storageWriteActionsDisabled}>
               上传文件
             </Button>
           </Upload>
@@ -198,12 +253,19 @@ export function BaaSStoragePage() {
           rowKey="id"
           search={false}
           options={false}
-          dataSource={filesQuery.data?.items ?? []}
+          dataSource={filesUnavailable ? [] : filesQuery.data?.items ?? []}
           loading={filesQuery.isLoading}
+          locale={{
+            emptyText: filesUnavailable
+                ? <Empty description="平台服务暂不可达，正在等待自动恢复" />
+                : filesQuery.isLoading
+                  ? "对象存储文件加载中"
+                : <Empty description="当前工作空间暂无对象存储文件" />,
+          }}
           pagination={{
             current: pagination.current,
             pageSize: pagination.pageSize,
-            total: filesQuery.data?.total ?? 0,
+            total: filesUnavailable ? 0 : filesQuery.data?.total ?? 0,
             position: ["bottomRight"],
             onChange: (page, pageSize) => setPagination({ current: page, pageSize }),
           }}
@@ -220,6 +282,12 @@ export function BaaSStoragePage() {
               dataIndex: "bucket_name",
               width: 160,
               render: (_, record) => <HorizontalText value={record.bucket_name} maxWidth={140} />,
+            },
+            {
+              title: "工作空间",
+              dataIndex: "tenant_code",
+              width: 150,
+              render: (_, record) => <HorizontalText value={record.tenant_code} maxWidth={130} />,
             },
             {
               title: "文件类型",
@@ -255,6 +323,7 @@ export function BaaSStoragePage() {
                   <Button
                     type="link"
                     icon={<DownloadOutlined />}
+                    disabled={storageServiceDisabled}
                     onClick={() => void handleDownload(record)}
                   >
                     下载
@@ -263,6 +332,7 @@ export function BaaSStoragePage() {
                     type="link"
                     danger
                     icon={<DeleteOutlined />}
+                    disabled={storageWriteActionsDisabled}
                     onClick={() => deleteMutation.mutate(record.id)}
                   >
                     删除

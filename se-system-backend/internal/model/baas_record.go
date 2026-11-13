@@ -5,6 +5,7 @@ import "time"
 // BaaSRecord 描述云端数据库集合中的一条结构化记录。
 type BaaSRecord struct {
 	ID           uint      `gorm:"primaryKey"`
+	TenantCode   string    `gorm:"size:64;index;not null;default:sample-room-a"`
 	CollectionID uint      `gorm:"index;not null"`
 	RecordKey    string    `gorm:"size:128;index;not null"`
 	Title        string    `gorm:"size:128;not null"`

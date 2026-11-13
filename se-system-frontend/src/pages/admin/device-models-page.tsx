@@ -1,18 +1,21 @@
 import {
   DrawerForm,
-  ProCard,
   ProFormSelect,
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Alert, Button, Empty, Popconfirm, Space, Tag, Typography, message } from "antd";
-import { useMemo, useState } from "react";
+import { Alert, Button, Empty, Popconfirm, Space, Tag, message } from "antd";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { hasPermission } from "../../lib/permissions";
 import { getRequestErrorDescription } from "../../lib/request";
 import {
@@ -44,6 +47,7 @@ const categoryOptions = [
   { label: "环境调节", value: "air_conditioner" },
   { label: "门禁控制", value: "access_control" },
   { label: "安防监控", value: "security" },
+  { label: "传感诊断", value: "sensor" },
 ];
 
 const categoryLabelMap = Object.fromEntries(
@@ -55,6 +59,12 @@ export function DeviceModelsPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
   const canManageDevices = hasPermission(user, "device.manage");
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
+  const platformReachable = connectivity.browserOnline && connectivity.backendReachable;
   const [filters, setFilters] = useState(initialFilters);
   const [pagination, setPagination] = useState<DeviceModelPagination>({
     current: 1,
@@ -70,7 +80,11 @@ export function DeviceModelsPage() {
         keyword: filters.keyword,
         category: filters.category,
       }),
+    enabled: platformReachable,
   });
+
+  const modelsUnavailable = !platformReachable || modelsQuery.isError;
+  const modelWriteActionsDisabled = !canManageDevices || modelsUnavailable || !modelsQuery.data;
 
   const createMutation = useMutation({
     mutationFn: (payload: DeviceModelPayload) => createDeviceModel(payload),
@@ -110,11 +124,11 @@ export function DeviceModelsPage() {
 
   const totalProperties = useMemo(
     () =>
-      (modelsQuery.data?.items ?? []).reduce(
+      (modelsUnavailable ? [] : modelsQuery.data?.items ?? []).reduce(
         (total, item) => total + item.property_codes.length,
         0,
       ),
-    [modelsQuery.data?.items],
+    [modelsQuery.data?.items, modelsUnavailable],
   );
 
   return (
@@ -123,78 +137,62 @@ export function DeviceModelsPage() {
         <StatisticCard
           statistic={{
             title: "模型总数",
-            value: modelsQuery.data?.total ?? 0,
+            value: modelsUnavailable || !modelsQuery.data ? "-" : modelsQuery.data.total,
             suffix: "个",
           }}
         />
         <StatisticCard
           statistic={{
             title: "属性总数",
-            value: totalProperties,
+            value: modelsUnavailable || !modelsQuery.data ? "-" : totalProperties,
             suffix: "项",
           }}
         />
         <StatisticCard
           statistic={{
-            title: "绑定设备数",
-            value:
-              (modelsQuery.data?.items ?? []).reduce(
+            title: "绑定记录数",
+            value: modelsUnavailable || !modelsQuery.data
+              ? "-"
+              : (modelsQuery.data.items ?? []).reduce(
                 (total, item) => total + item.bound_device_count,
                 0,
-              ) ?? 0,
-            suffix: "台",
+              ),
+            suffix: "条",
           }}
         />
         <StatisticCard
           statistic={{
             title: "覆盖分类",
-            value: new Set((modelsQuery.data?.items ?? []).map((item) => item.category)).size,
+            value: modelsUnavailable || !modelsQuery.data
+              ? "-"
+              : new Set(modelsQuery.data.items.map((item) => item.category)).size,
             suffix: "类",
           }}
         />
       </div>
 
-      <ProCard
-        title="设备模型管理"
-        extra={
-          <Space size={8}>
-            <Tag color="processing">模型配置</Tag>
-            <Tag>{user?.workspace_name ?? "未选择工作空间"}</Tag>
-          </Space>
-        }
-      >
-        {modelsQuery.isError ? (
-          <Alert
-            showIcon
-            type="error"
-            message="设备模型加载失败"
-            description={getRequestErrorDescription(modelsQuery.error, "当前工作空间下的设备模型暂时不可用。")}
-            style={{ marginBottom: 12 }}
-          />
-        ) : null}
-        <Typography.Text type="secondary">
-          当前页面支持定义设备属性、功能点和事件模型，用于后续低代码编辑器、实时监控与设备接入能力复用。
-        </Typography.Text>
-      </ProCard>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          submitter={{
-            searchConfig: {
-              submitText: "模型筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      {modelsQuery.isError ? (
+        <Alert
+          showIcon
+          type="error"
+          message="设备模型加载失败"
+          description={getRequestErrorDescription(modelsQuery.error, "当前工作空间下的设备模型暂时不可用。")}
+          action={<Button size="small" onClick={() => void modelsQuery.refetch()}>重新加载</Button>}
+        />
+      ) : null}
+
+      <StandardFilterCard
+        title="模型筛选"
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
               category: values.category ?? "",
             });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-        >
+        }}
+      >
           <ProFormText
             name="keyword"
             label="关键字"
@@ -205,8 +203,7 @@ export function DeviceModelsPage() {
             label="设备分类"
             options={categoryOptions}
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProTable<DeviceModelItem>
         rowKey="id"
@@ -214,15 +211,19 @@ export function DeviceModelsPage() {
         options={false}
         loading={modelsQuery.isLoading}
         headerTitle="设备模型定义"
-        dataSource={modelsQuery.data?.items ?? []}
+        dataSource={modelsUnavailable ? [] : modelsQuery.data?.items ?? []}
         scroll={{ x: "max-content", scrollToFirstRowOnChange: true }}
         toolBarRender={() => [
           <DrawerForm<DeviceModelPayload>
             key="create-model"
             title="新建设备模型"
-            trigger={<Button type="primary" disabled={!canManageDevices}>新建设备模型</Button>}
+            trigger={<Button type="primary" disabled={modelWriteActionsDisabled}>新建设备模型</Button>}
             width={520}
             onFinish={async (values) => {
+              if (!platformReachable) {
+                message.warning("平台服务暂不可达，当前无法创建设备模型");
+                return false;
+              }
               await createMutation.mutateAsync(values);
               return true;
             }}
@@ -265,12 +266,16 @@ export function DeviceModelsPage() {
           </DrawerForm>,
         ]}
         locale={{
-          emptyText: modelsQuery.isLoading ? "设备模型加载中" : <Empty description="当前工作空间暂无设备模型定义" />,
+          emptyText: modelsUnavailable
+            ? <Empty description="平台服务暂不可达，正在等待自动恢复" />
+            : modelsQuery.isLoading
+              ? "设备模型加载中"
+              : <Empty description="当前工作空间暂无设备模型定义" />,
         }}
         pagination={{
           current: pagination.current,
           pageSize: pagination.pageSize,
-          total: modelsQuery.data?.total ?? 0,
+          total: modelsUnavailable ? 0 : modelsQuery.data?.total ?? 0,
           position: ["bottomRight"],
           showSizeChanger: true,
           onChange: (current, pageSize) => {
@@ -343,7 +348,7 @@ export function DeviceModelsPage() {
             ),
           },
           {
-            title: "绑定设备",
+            title: "绑定记录",
             dataIndex: "bound_device_count",
             width: 120,
           },
@@ -365,7 +370,7 @@ export function DeviceModelsPage() {
                 key={`edit-${record.id}`}
                 title="编辑设备模型"
                 width={520}
-                trigger={<Button type="link" disabled={!canManageDevices}>编辑</Button>}
+                trigger={<Button type="link" disabled={modelWriteActionsDisabled}>编辑</Button>}
                 initialValues={{
                   name: record.name,
                   model_code: record.model_code,
@@ -376,6 +381,10 @@ export function DeviceModelsPage() {
                   description: record.description,
                 }}
                 onFinish={async (values) => {
+                  if (!platformReachable) {
+                    message.warning("平台服务暂不可达，当前无法保存设备模型");
+                    return false;
+                  }
                   await updateMutation.mutateAsync({
                     modelId: record.id,
                     payload: values,
@@ -420,9 +429,9 @@ export function DeviceModelsPage() {
                 key={`delete-${record.id}`}
                 title="确定删除该设备模型吗？"
                 onConfirm={() => deleteMutation.mutate(record.id)}
-                disabled={!canManageDevices}
+                disabled={modelWriteActionsDisabled}
               >
-                <Button type="link" danger disabled={!canManageDevices}>
+                <Button type="link" danger disabled={modelWriteActionsDisabled}>
                   删除
                 </Button>
               </Popconfirm>,

@@ -10,12 +10,14 @@ import (
 
 	"smart-home-system/se-system-backend/internal/model"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 // ProjectVersionService 负责应用版本控制相关业务逻辑。
 type ProjectVersionService struct {
-	db *gorm.DB
+	db    *gorm.DB
+	redis *redis.Client
 }
 
 // ProjectVersionListQuery 描述应用版本列表的查询参数。
@@ -61,6 +63,7 @@ type ProjectVersionLowCodePageSnapshot struct {
 // ProjectVersionItem 描述版本控制页需要展示的版本列表项。
 type ProjectVersionItem struct {
 	ID               uint                   `json:"id"`
+	TenantCode       string                 `json:"tenant_code"`
 	ProjectID        uint                   `json:"project_id"`
 	ProjectName      string                 `json:"project_name"`
 	VersionCode      string                 `json:"version_code"`
@@ -103,8 +106,8 @@ type ProjectVersionCompareResult struct {
 }
 
 // NewProjectVersionService 负责创建应用版本控制服务。
-func NewProjectVersionService(db *gorm.DB) *ProjectVersionService {
-	return &ProjectVersionService{db: db}
+func NewProjectVersionService(db *gorm.DB, redisClient *redis.Client) *ProjectVersionService {
+	return &ProjectVersionService{db: db, redis: redisClient}
 }
 
 // ListVersions 负责按项目返回版本历史分页结果。
@@ -118,10 +121,25 @@ func (s *ProjectVersionService) ListVersions(
 
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
+	var project model.AppProject
+	if err := s.db.WithContext(ctx).
+		Where("id = ? AND tenant_code = ?", query.ProjectID, tenantCode).
+		First(&project).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前工作空间下未找到目标应用项目")
+		}
+
+		return nil, fmt.Errorf("查询应用项目失败: %w", err)
+	}
 
 	dbQuery := s.db.WithContext(ctx).
 		Model(&model.AppProjectVersion{}).
-		Where("project_id = ?", query.ProjectID)
+		Where("tenant_code = ? AND project_id = ?", tenantCode, query.ProjectID)
 
 	keyword := strings.TrimSpace(query.Keyword)
 	if keyword != "" {
@@ -142,17 +160,6 @@ func (s *ProjectVersionService) ListVersions(
 	var total int64
 	if err := dbQuery.Count(&total).Error; err != nil {
 		return nil, fmt.Errorf("统计版本数量失败: %w", err)
-	}
-
-	var project model.AppProject
-	if err := s.db.WithContext(ctx).
-		Where("id = ?", query.ProjectID).
-		First(&project).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("应用项目不存在")
-		}
-
-		return nil, fmt.Errorf("查询应用项目失败: %w", err)
 	}
 
 	var versions []model.AppProjectVersion
@@ -189,12 +196,20 @@ func (s *ProjectVersionService) CreateVersion(
 	input ProjectVersionInput,
 ) (*ProjectVersionItem, error) {
 	var createdVersion model.AppProjectVersion
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+	createdBy, err := resolveAppOperatorName(ctx, s.db, tenantCode, input.CreatedBy)
+	if err != nil {
+		return nil, err
+	}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var project model.AppProject
-		if err := tx.Where("id = ?", projectID).First(&project).Error; err != nil {
+		if err := tx.Where("id = ? AND tenant_code = ?", projectID, tenantCode).First(&project).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
-				return fmt.Errorf("应用项目不存在")
+				return newAccessError("当前工作空间下未找到目标应用项目")
 			}
 
 			return fmt.Errorf("查询应用项目失败: %w", err)
@@ -221,12 +236,13 @@ func (s *ProjectVersionService) CreateVersion(
 		}
 
 		createdVersion = model.AppProjectVersion{
+			TenantCode:  tenantCode,
 			ProjectID:   project.ID,
 			VersionCode: versionCode,
 			VersionName: versionName,
 			ChangeLog:   strings.TrimSpace(input.ChangeLog),
 			TriggerType: "manual",
-			CreatedBy:   normalizeProjectOwner(input.CreatedBy),
+			CreatedBy:   createdBy,
 			Snapshot:    snapshotContent,
 		}
 
@@ -242,7 +258,7 @@ func (s *ProjectVersionService) CreateVersion(
 
 	var project model.AppProject
 	if err := s.db.WithContext(ctx).
-		Where("id = ?", projectID).
+		Where("id = ? AND tenant_code = ?", projectID, tenantCode).
 		First(&project).Error; err != nil {
 		return nil, fmt.Errorf("查询项目最新状态失败: %w", err)
 	}
@@ -266,23 +282,28 @@ func (s *ProjectVersionService) CompareVersions(
 		return nil, fmt.Errorf("版本对比参数不完整")
 	}
 
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
 	var project model.AppProject
 	if err := s.db.WithContext(ctx).
-		Where("id = ?", projectID).
+		Where("id = ? AND tenant_code = ?", projectID, tenantCode).
 		First(&project).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("应用项目不存在")
+			return nil, newAccessError("当前工作空间下未找到目标应用项目")
 		}
 
 		return nil, fmt.Errorf("查询应用项目失败: %w", err)
 	}
 
-	leftVersion, err := s.findVersionByID(ctx, projectID, leftVersionID)
+	leftVersion, err := s.findVersionByID(ctx, tenantCode, projectID, leftVersionID)
 	if err != nil {
 		return nil, err
 	}
 
-	rightVersion, err := s.findVersionByID(ctx, projectID, rightVersionID)
+	rightVersion, err := s.findVersionByID(ctx, tenantCode, projectID, rightVersionID)
 	if err != nil {
 		return nil, err
 	}
@@ -313,12 +334,16 @@ func (s *ProjectVersionService) RollbackVersion(
 	versionID uint,
 ) (*ProjectVersionItem, error) {
 	var restoredVersion model.AppProjectVersion
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var project model.AppProject
-		if err := tx.Where("id = ?", projectID).First(&project).Error; err != nil {
+		if err := tx.Where("id = ? AND tenant_code = ?", projectID, tenantCode).First(&project).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
-				return fmt.Errorf("应用项目不存在")
+				return newAccessError("当前工作空间下未找到目标应用项目")
 			}
 
 			return fmt.Errorf("查询应用项目失败: %w", err)
@@ -327,6 +352,7 @@ func (s *ProjectVersionService) RollbackVersion(
 		var version model.AppProjectVersion
 		if err := tx.
 			Where("id = ? AND project_id = ?", versionID, projectID).
+			Where("tenant_code = ?", tenantCode).
 			First(&version).Error; err != nil {
 			if err == gorm.ErrRecordNotFound {
 				return fmt.Errorf("目标版本不存在")
@@ -354,7 +380,7 @@ func (s *ProjectVersionService) RollbackVersion(
 
 	var project model.AppProject
 	if err := s.db.WithContext(ctx).
-		Where("id = ?", projectID).
+		Where("id = ? AND tenant_code = ?", projectID, tenantCode).
 		First(&project).Error; err != nil {
 		return nil, fmt.Errorf("查询回滚后的项目状态失败: %w", err)
 	}
@@ -411,12 +437,13 @@ func (s *ProjectVersionService) buildVersionCode(
 // findVersionByID 负责按项目范围查询指定版本。
 func (s *ProjectVersionService) findVersionByID(
 	ctx context.Context,
+	tenantCode string,
 	projectID uint,
 	versionID uint,
 ) (model.AppProjectVersion, error) {
 	var version model.AppProjectVersion
 	if err := s.db.WithContext(ctx).
-		Where("id = ? AND project_id = ?", versionID, projectID).
+		Where("id = ? AND tenant_code = ? AND project_id = ?", versionID, tenantCode, projectID).
 		First(&version).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			return model.AppProjectVersion{}, fmt.Errorf("目标版本不存在")
@@ -430,7 +457,21 @@ func (s *ProjectVersionService) findVersionByID(
 
 // marshalProjectVersionSnapshot 负责把项目状态序列化为版本快照。
 func marshalProjectVersionSnapshot(tx *gorm.DB, project model.AppProject) (string, error) {
+	return marshalProjectVersionSnapshotWithSchema(tx, project, "")
+}
+
+// marshalProjectVersionSnapshotWithSchema 负责在发布场景用已固化 Schema 覆盖版本快照，且不修改编辑态页面。
+func marshalProjectVersionSnapshotWithSchema(
+	tx *gorm.DB,
+	project model.AppProject,
+	schemaJSON string,
+) (string, error) {
 	snapshot := buildProjectVersionSnapshot(tx, project)
+	if normalizedSchema := strings.TrimSpace(schemaJSON); normalizedSchema != "" {
+		snapshot.LowCodePage = &ProjectVersionLowCodePageSnapshot{
+			SchemaJSON: normalizedSchema,
+		}
+	}
 	content, err := json.Marshal(snapshot)
 	if err != nil {
 		return "", fmt.Errorf("序列化版本快照失败: %w", err)
@@ -473,7 +514,7 @@ func buildProjectVersionSnapshot(tx *gorm.DB, project model.AppProject) ProjectV
 	if tx != nil {
 		var page model.AppProjectLowcodePage
 		if err := tx.
-			Where("project_id = ?", project.ID).
+			Where("tenant_code = ? AND project_id = ?", project.TenantCode, project.ID).
 			First(&page).Error; err == nil && strings.TrimSpace(page.SchemaJSON) != "" {
 			snapshot.LowCodePage = &ProjectVersionLowCodePageSnapshot{
 				SchemaJSON: page.SchemaJSON,
@@ -496,6 +537,7 @@ func toProjectVersionItem(
 
 	item := ProjectVersionItem{
 		ID:               version.ID,
+		TenantCode:       version.TenantCode,
 		ProjectID:        version.ProjectID,
 		ProjectName:      project.Name,
 		VersionCode:      version.VersionCode,
@@ -574,28 +616,14 @@ func restoreProjectBySnapshot(
 	project.Name = strings.TrimSpace(snapshot.Name)
 	project.ProjectCode = strings.TrimSpace(snapshot.ProjectCode)
 	project.TargetType = normalizeProjectTargetType(snapshot.TargetType)
-	project.Status = normalizeProjectStatus(snapshot.Status)
 	project.TemplateName = strings.TrimSpace(snapshot.TemplateName)
 	project.ModuleCount = snapshot.ModuleCount
 	project.ComponentCount = snapshot.ComponentCount
 	project.OwnerName = normalizeProjectOwner(snapshot.OwnerName)
 	project.Description = strings.TrimSpace(snapshot.Description)
 	project.EntryPath = normalizeProjectEntryPath(snapshot.EntryPath, project.ProjectCode)
-	project.Domain = strings.TrimSpace(snapshot.Domain)
 	project.LatestVersion = versionCode
-
-	if strings.TrimSpace(snapshot.LastPublishedAt) == "" {
-		project.LastPublishedAt = nil
-		return
-	}
-
-	parsedTime, err := time.Parse(time.RFC3339, snapshot.LastPublishedAt)
-	if err != nil {
-		project.LastPublishedAt = nil
-		return
-	}
-
-	project.LastPublishedAt = &parsedTime
+	// 回滚只恢复项目可编辑配置，发布状态、域名和最近发布时间仍由真实发布记录维护。
 }
 
 // normalizeVersionTriggerType 负责统一版本触发类型字段。

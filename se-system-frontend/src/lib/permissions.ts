@@ -6,9 +6,5 @@ export function hasPermission(user: AuthUser | null, permissionCode: string) {
     return false;
   }
 
-  if (user.role_code === "admin") {
-    return true;
-  }
-
   return user.permission_codes.includes(permissionCode);
 }

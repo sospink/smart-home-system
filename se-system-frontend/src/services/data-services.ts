@@ -8,6 +8,8 @@ import type {
   DataCollectionRuleListParams,
   DataCollectionRuleListResponse,
   DataCollectionRulePayload,
+  DataCollectionRunResult,
+  DataFilterOptionsResult,
   DataQueryItem,
   DataQueryParams,
   DataTimeseriesOverview,
@@ -39,6 +41,12 @@ export function updateDataCollectionRule(ruleId: number, payload: DataCollection
     .then((response) => response.data.data);
 }
 
+export function runDataCollectionRule(ruleId: number) {
+  return request
+    .post<ApiResponse<DataCollectionRunResult>>(`/data/collection/rules/${ruleId}/run`)
+    .then((response) => response.data.data);
+}
+
 export function deleteDataCollectionRule(ruleId: number) {
   return request.delete<ApiResponse<undefined>>(`/data/collection/rules/${ruleId}`);
 }
@@ -49,15 +57,21 @@ export function listDataCollectionLogs(params: DataCollectionLogListParams) {
     .then((response) => response.data.data);
 }
 
-export function getDataTimeseriesOverview() {
+export function getDataTimeseriesOverview(sourceScope: DataQueryParams["sourceScope"] = "real") {
   return request
-    .get<ApiResponse<DataTimeseriesOverview>>("/data/timeseries/overview")
+    .get<ApiResponse<DataTimeseriesOverview>>("/data/timeseries/overview", { params: { sourceScope } })
     .then((response) => response.data.data);
 }
 
 export function queryData(params: DataQueryParams) {
   return request
     .get<ApiResponse<PaginatedList<DataQueryItem>>>("/data/query", { params })
+    .then((response) => response.data.data);
+}
+
+export function getDataFilterOptions(sourceScope: DataQueryParams["sourceScope"] = "real") {
+  return request
+    .get<ApiResponse<DataFilterOptionsResult>>("/data/filter-options", { params: { sourceScope } })
     .then((response) => response.data.data);
 }
 

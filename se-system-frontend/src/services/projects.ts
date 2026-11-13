@@ -9,6 +9,12 @@ import type {
   PaginatedList,
 } from "../types/api";
 
+export const projectOptionsStaleTime = 30_000;
+
+export function getProjectOptionsQueryKey(tenantCode?: string | null) {
+  return ["project-options", tenantCode ?? ""] as const;
+}
+
 export function listProjects(params: AppProjectListParams) {
   return request
     .get<ApiResponse<PaginatedList<AppProjectItem>>>("/projects", { params })

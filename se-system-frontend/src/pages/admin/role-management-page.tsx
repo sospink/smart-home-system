@@ -5,15 +5,20 @@ import {
   ProFormText,
   ProFormTextArea,
   ProTable,
-  QueryFilter,
   StatisticCard,
 } from "@ant-design/pro-components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Alert, Button, Empty, Space, Tag, Typography, message } from "antd";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 
 import { HorizontalText } from "../../components/common/horizontal-text";
+import { StandardFilterCard } from "../../components/common/standard-filter-card";
+import {
+  getPlatformConnectivitySnapshot,
+  subscribePlatformConnectivity,
+} from "../../lib/platform-connectivity";
 import { hasPermission } from "../../lib/permissions";
+import { getRequestErrorDescription } from "../../lib/request";
 import { createRole, listRoles, updateRole } from "../../services/roles";
 import { useAuthStore } from "../../stores/auth-store";
 import type { RoleItem, RolePayload } from "../../types/api";
@@ -32,6 +37,8 @@ const permissionOptions = [
   { label: "角色管理", value: "role.manage" },
   { label: "用户管理", value: "user.manage" },
   { label: "设备管理", value: "device.manage" },
+  { label: "场景管理", value: "scene.manage" },
+  { label: "BaaS 服务管理", value: "baas.manage" },
   { label: "设备访问控制", value: "device.access.manage" },
   { label: "项目管理", value: "project.manage" },
   { label: "发布管理", value: "release.manage" },
@@ -61,6 +68,12 @@ function formatDateTime(value: string) {
 export function RoleManagementPage() {
   const queryClient = useQueryClient();
   const user = useAuthStore((state) => state.user);
+  const updateUser = useAuthStore((state) => state.updateUser);
+  const connectivity = useSyncExternalStore(
+    subscribePlatformConnectivity,
+    getPlatformConnectivitySnapshot,
+    getPlatformConnectivitySnapshot,
+  );
   const [filters, setFilters] = useState<RoleFilters>({ keyword: "" });
   const [pagination, setPagination] = useState<RolePagination>({
     current: 1,
@@ -86,7 +99,8 @@ export function RoleManagementPage() {
       setCreateVisible(false);
       void queryClient.invalidateQueries({ queryKey: ["roles"] });
     },
-    onError: () => message.error("创建角色失败，请检查角色编码是否重复"),
+    onError: (error) =>
+      message.error(getRequestErrorDescription(error, "创建角色失败，请检查角色编码是否重复")),
   });
 
   const updateMutation = useMutation({
@@ -97,12 +111,15 @@ export function RoleManagementPage() {
       roleId: number;
       payload: RolePayload;
     }) => updateRole(roleId, payload),
-    onSuccess: () => {
+    onSuccess: (role) => {
       message.success("保存角色成功");
       setEditingRole(null);
+      if (user && role.tenant_code === user.tenant_code && role.code === user.role_code) {
+        updateUser({ ...user, permission_codes: role.permission_codes });
+      }
       void queryClient.invalidateQueries({ queryKey: ["roles"] });
     },
-    onError: () => message.error("保存角色失败"),
+    onError: (error) => message.error(getRequestErrorDescription(error, "保存角色失败")),
   });
 
   const roleItems = useMemo(
@@ -117,6 +134,11 @@ export function RoleManagementPage() {
     (sum, role) => sum + role.permission_count,
     0,
   );
+  const platformUnavailable =
+    !connectivity.browserOnline || !connectivity.backendReachable;
+  const roleDataUnavailable = rolesQuery.isError || platformUnavailable;
+  const roleStatsUnavailable = roleDataUnavailable || !rolesQuery.data;
+  const roleActionsUnavailable = roleStatsUnavailable;
 
   return (
     <Space direction="vertical" size={16} style={{ width: "100%" }}>
@@ -125,24 +147,32 @@ export function RoleManagementPage() {
           statistic={{
             title: "角色总数",
             value: rolesQuery.data?.total ?? 0,
-            suffix: "个",
+            suffix: roleStatsUnavailable ? undefined : "个",
+            formatter: roleStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
-          statistic={{ title: "管理员角色", value: adminCount, suffix: "个" }}
+          statistic={{
+            title: "管理员角色",
+            value: adminCount,
+            suffix: roleStatsUnavailable ? undefined : "个",
+            formatter: roleStatsUnavailable ? () => "-" : undefined,
+          }}
         />
         <StatisticCard
           statistic={{
             title: "开发者角色",
             value: developerCount,
-            suffix: "个",
+            suffix: roleStatsUnavailable ? undefined : "个",
+            formatter: roleStatsUnavailable ? () => "-" : undefined,
           }}
         />
         <StatisticCard
           statistic={{
             title: "权限点总数",
             value: permissionCount,
-            suffix: "项",
+            suffix: roleStatsUnavailable ? undefined : "项",
+            formatter: roleStatsUnavailable ? () => "-" : undefined,
           }}
         />
       </div>
@@ -152,7 +182,15 @@ export function RoleManagementPage() {
           showIcon
           type="error"
           message="角色权限列表加载失败"
-          description="当前无法获取角色权限数据，请稍后刷新重试。"
+          description={getRequestErrorDescription(
+            rolesQuery.error,
+            "当前无法获取角色权限数据，请稍后重试。",
+          )}
+          action={(
+            <Button size="small" onClick={() => void rolesQuery.refetch()}>
+              重新加载
+            </Button>
+          )}
         />
       ) : null}
 
@@ -165,47 +203,51 @@ export function RoleManagementPage() {
         </Typography.Text>
       </ProCard>
 
-      <ProCard>
-        <QueryFilter
-          defaultCollapsed={false}
-          initialValues={filters}
-          submitter={{
-            searchConfig: {
-              submitText: "角色筛选",
-              resetText: "重置条件",
-            },
-          }}
-          onFinish={async (values) => {
+      <StandardFilterCard
+        title="角色筛选"
+        initialValues={filters}
+        onFinish={async (values) => {
             setFilters({
               keyword: values.keyword ?? "",
             });
             setPagination((current) => ({ ...current, current: 1 }));
             return true;
-          }}
-        >
+        }}
+      >
           <ProFormText
             name="keyword"
             label="关键字"
             placeholder="角色编码 / 角色名称 / 说明"
           />
-        </QueryFilter>
-      </ProCard>
+      </StandardFilterCard>
 
       <ProTable<RoleItem>
         rowKey="id"
         search={false}
         options={false}
-        loading={rolesQuery.isLoading}
+        loading={rolesQuery.isLoading || rolesQuery.isFetching}
         dataSource={roleItems}
         locale={{
-          emptyText: rolesQuery.isLoading ? "角色权限加载中" : <Empty description="当前筛选条件下暂无角色记录" />,
+          emptyText: roleDataUnavailable
+            ? (
+                <Empty description="平台服务暂不可达，正在等待自动恢复" />
+              )
+            : rolesQuery.isLoading
+              ? "角色权限加载中"
+              : (
+                <Empty
+                  description="当前筛选条件下暂无角色记录"
+                />
+              ),
         }}
         headerTitle="角色权限列表"
         toolBarRender={() => [
           <Button
             key="create-role"
             type="primary"
-            disabled={!hasPermission(user, "role.manage")}
+            disabled={
+              roleActionsUnavailable || !hasPermission(user, "role.manage")
+            }
             onClick={() => setCreateVisible(true)}
           >
             新建角色
@@ -290,7 +332,10 @@ export function RoleManagementPage() {
                 <Button
                   size="small"
                   type="link"
-                  disabled={!hasPermission(user, "role.manage")}
+                  disabled={
+                    roleActionsUnavailable ||
+                    !hasPermission(user, "role.manage")
+                  }
                   onClick={() => setEditingRole(record)}
                 >
                   编辑权限
@@ -305,10 +350,18 @@ export function RoleManagementPage() {
         title="新建角色"
         open={createVisible}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setCreateVisible(false),
         }}
+        submitter={{
+          submitButtonProps: { disabled: roleActionsUnavailable },
+        }}
         onFinish={async (values) => {
+          if (roleActionsUnavailable) {
+            message.warning("平台服务暂不可达，当前无法创建角色");
+            return false;
+          }
+
           await createMutation.mutateAsync({
             code: values.code!,
             name: values.name!,
@@ -342,8 +395,11 @@ export function RoleManagementPage() {
         title="编辑角色权限"
         open={Boolean(editingRole)}
         modalProps={{
-          destroyOnClose: true,
+          destroyOnHidden: true,
           onCancel: () => setEditingRole(null),
+        }}
+        submitter={{
+          submitButtonProps: { disabled: roleActionsUnavailable },
         }}
         initialValues={
           editingRole
@@ -356,7 +412,10 @@ export function RoleManagementPage() {
             : undefined
         }
         onFinish={async (values) => {
-          if (!editingRole) {
+          if (!editingRole || roleActionsUnavailable) {
+            if (roleActionsUnavailable) {
+              message.warning("平台服务暂不可达，当前无法保存角色权限");
+            }
             return false;
           }
 
@@ -377,6 +436,8 @@ export function RoleManagementPage() {
           name="code"
           label="角色编码"
           rules={[{ required: true }]}
+          fieldProps={{ disabled: true }}
+          extra="创建后不可修改"
         />
         <ProFormText
           name="name"

@@ -38,15 +38,16 @@ const state = reactive({
 })
 
 const applyData = (payload: any) => {
+  const fallbackDataset = Array.isArray(props.chartConfig.option.dataset) ? props.chartConfig.option.dataset : []
   if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
     state.title = payload.title ?? props.chartConfig.option.title ?? ''
     state.subtitle = payload.subtitle ?? props.chartConfig.option.subtitle ?? ''
-    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : []
+    state.dataset = Array.isArray(payload.dataset) ? payload.dataset : fallbackDataset
     return
   }
   state.title = props.chartConfig.option.title ?? ''
   state.subtitle = props.chartConfig.option.subtitle ?? ''
-  state.dataset = Array.isArray(payload) ? payload : []
+  state.dataset = Array.isArray(payload) ? payload : fallbackDataset
 }
 
 watch(() => props.chartConfig.option, newData => applyData(newData), { deep: true, immediate: true })
@@ -55,6 +56,7 @@ useChartDataFetch(props.chartConfig, useChartEditStore, (newData: any) => applyD
 
 <style scoped>
 .pulse-panel {
+  container-type: inline-size;
   width: 100%;
   height: 100%;
   padding: 18px 20px;
@@ -158,6 +160,52 @@ useChartDataFetch(props.chartConfig, useChartEditStore, (newData: any) => applyD
   margin-top: 6px;
   color: rgba(194, 216, 255, 0.82);
   font-size: 12px;
+}
+
+@container (max-width: 360px) {
+  .pulse-panel {
+    padding: 14px 16px;
+  }
+
+  .pulse-panel__header {
+    margin-bottom: 10px;
+  }
+
+  .pulse-panel__title {
+    font-size: 18px;
+  }
+
+  .pulse-panel__subtitle {
+    margin-top: 4px;
+  }
+
+  .pulse-panel__grid {
+    gap: 8px;
+  }
+
+  .pulse-panel__item {
+    gap: 8px;
+    padding: 8px;
+  }
+
+  .pulse-panel__ring {
+    width: 42px;
+    height: 42px;
+    font-size: 16px;
+  }
+
+  .pulse-panel__ring::after {
+    inset: -5px;
+  }
+
+  .pulse-panel__label {
+    font-size: 12px;
+  }
+
+  .pulse-panel__note {
+    margin-top: 4px;
+    font-size: 11px;
+  }
 }
 
 @keyframes pulse-wave {

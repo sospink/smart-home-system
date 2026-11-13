@@ -1,6 +1,6 @@
 import { ref } from 'vue'
-import { ChartEnum } from '@/enums/pageEnum'
-import { fetchPathByName, routerTurnByPath, openNewWindow, previewPath } from '@/utils'
+import { ChartEnum, PreviewEnum } from '@/enums/pageEnum'
+import { routerTurnByName } from '@/utils'
 import { Chartype } from '../../../index.d'
 export const useModalDataInit = () => {
   const modalShow = ref<boolean>(false)
@@ -22,13 +22,17 @@ export const useModalDataInit = () => {
   // 编辑处理
   const editHandle = (cardData: Chartype) => {
     if (!cardData) return
-    const path = fetchPathByName(ChartEnum.CHART_HOME_NAME, 'href')
-    routerTurnByPath(path, [cardData.id], undefined, true)
+    routerTurnByName(ChartEnum.CHART_HOME_NAME, false, false, {
+      id: cardData.id
+    })
   }
 
   // 预览处理
   const previewHandle = (cardData: Chartype) => {
-    openNewWindow(previewPath(cardData.id))
+    if (!cardData) return
+    routerTurnByName(PreviewEnum.CHART_PREVIEW_NAME, false, true, {
+      id: cardData.id
+    })
   }
 
   return {

@@ -87,9 +87,9 @@
 
 <script setup lang="ts">
 import { ref, toRefs, PropType } from 'vue'
-import { MonacoEditor } from '@/components/Pages/MonacoEditor'
+import MonacoEditor from '@/components/Pages/MonacoEditor/index.vue'
 import { RequestHeaderTable } from '../RequestHeaderTable/index'
-import { SettingItemBox, SettingItem } from '@/components/Pages/ChartItemSetting'
+import SettingItemBox from '@/components/Pages/ChartItemSetting/SettingItemBox.vue'
 import { useTargetData } from '@/views/chart/ContentConfigurations/components/hooks/useTargetData.hook'
 import { RequestConfigType } from '@/store/modules/chartEditStore/chartEditStore.d'
 import {

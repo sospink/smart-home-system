@@ -1,16 +1,20 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"smart-home-system/se-system-backend/internal/auth"
 	"smart-home-system/se-system-backend/internal/config"
 	"smart-home-system/se-system-backend/internal/middleware"
+	"smart-home-system/se-system-backend/internal/model"
 	"smart-home-system/se-system-backend/internal/realtime"
 	"smart-home-system/se-system-backend/internal/service"
 
@@ -22,6 +26,7 @@ import (
 // Services 汇总当前 HTTP 层需要依赖的服务。
 type Services struct {
 	Auth            *service.AuthService
+	Dashboard       *service.DashboardService
 	Amis            *service.AmisService
 	Goview          *service.GoviewService
 	Roles           *service.RoleService
@@ -31,6 +36,7 @@ type Services struct {
 	DeviceGateway   *service.DeviceGatewayService
 	DeviceModels    *service.DeviceModelService
 	DeviceAccess    *service.DeviceAccessService
+	Scenes          *service.SceneService
 	APIPlatform     *service.APIPlatformService
 	BaaSDatabase    *service.BaaSDatabaseService
 	BaaSFunctions   *service.BaaSFunctionService
@@ -49,9 +55,11 @@ type Services struct {
 
 const goviewSessionCookieName = "goview_session"
 const amisSessionCookieName = "amis_session"
+const onlineIDEProxySessionCookieName = "online_ide_proxy_session"
 
 // goviewOK 负责返回 GoView 规范的成功响应。
 func goviewOK(c *gin.Context, data any) {
+	middleware.SetAuditResponse(c, 200, "")
 	c.JSON(http.StatusOK, gin.H{
 		"code":    200,
 		"data":    data,
@@ -61,6 +69,7 @@ func goviewOK(c *gin.Context, data any) {
 
 // goviewFail 负责返回 GoView 规范的失败响应。
 func goviewFail(c *gin.Context, code int, message string) {
+	middleware.SetAuditResponse(c, code, fmt.Sprintf("GoView 业务失败 %d | %s", code, message))
 	c.JSON(http.StatusOK, gin.H{
 		"code":    code,
 		"data":    nil,
@@ -87,6 +96,8 @@ func RegisterAPIRoutes(
 			},
 		},
 	}
+	// 在线 IDE 代理资源请求数量较多，独立于业务审计中间件注册，避免静态资源和 WebSocket 握手污染审计日志。
+	router.Any("/api/v1/ide/proxy/*path", handler.proxyOnlineIDE)
 
 	api := router.Group("/api/v1")
 	api.Use(auditMiddleware)
@@ -94,11 +105,15 @@ func RegisterAPIRoutes(
 		authGroup := api.Group("/auth")
 		authGroup.POST("/login", handler.login)
 		authGroup.POST("/refresh", handler.refresh)
+		authGroup.POST("/logout", authMiddleware, handler.logout)
+		authGroup.GET("/session", authMiddleware, handler.getSession)
 	}
 
 	if cfg.WebSocket.EnableStatusChannel {
 		api.GET("/ws/device-status", handler.connectDeviceStatusStream)
 	}
+	api.GET("/ide/status", authMiddleware, handler.getOnlineIDEStatus)
+	api.POST("/ide/session-ticket", authMiddleware, handler.createOnlineIDESessionTicket)
 	api.GET("/ide/session-init", handler.initOnlineIDESession)
 	api.Any("/h5/proxy", handler.proxyH5ReadOnlyData)
 
@@ -115,7 +130,9 @@ func RegisterAPIRoutes(
 		protected.POST("/tenants/:id/switch", handler.switchTenant)
 
 		protected.GET("/users", handler.listUsers)
+		protected.GET("/dashboard/summary", handler.getDashboardSummary)
 		protected.POST("/users", handler.createUser)
+		protected.POST("/users/import", handler.importUsers)
 		protected.PATCH("/users/:id/status", handler.updateUserStatus)
 		protected.POST("/users/:id/reset-password", handler.resetUserPassword)
 		protected.DELETE("/users/:id", handler.deleteUser)
@@ -126,7 +143,18 @@ func RegisterAPIRoutes(
 		protected.PUT("/devices/:id", handler.updateDevice)
 		protected.POST("/devices/:id/control", handler.controlDevice)
 		protected.DELETE("/devices/:id", handler.deleteDevice)
+		protected.GET("/scenes", handler.listScenes)
+		protected.POST("/scenes", handler.createScene)
+		protected.PUT("/scenes/:id", handler.updateScene)
+		protected.DELETE("/scenes/:id", handler.deleteScene)
+		protected.POST("/scenes/:id/execute", handler.executeScene)
+		protected.GET("/scenes/:id/executions", handler.listSceneExecutions)
 		protected.GET("/device-gateway/overview", handler.getDeviceGatewayOverview)
+		protected.GET("/device-gateway", handler.listDeviceGateways)
+		protected.POST("/device-gateway", handler.createDeviceGateway)
+		protected.GET("/device-gateway/events", handler.listDeviceGatewayEvents)
+		protected.POST("/device-gateway/:gatewayCode/discover", handler.discoverDeviceGateway)
+		protected.POST("/device-gateway/:gatewayCode/sync", handler.syncDeviceGateway)
 		protected.PUT("/device-gateway/:id", handler.updateDeviceGateway)
 		protected.GET("/device-models", handler.listDeviceModels)
 		protected.POST("/device-models", handler.createDeviceModel)
@@ -138,6 +166,7 @@ func RegisterAPIRoutes(
 		protected.GET("/api-platform/websocket", handler.getAPIPlatformWebSocket)
 		protected.GET("/api-platform/mqtt", handler.getAPIPlatformMQTT)
 		protected.GET("/api-platform/docs", handler.getAPIPlatformDocs)
+		protected.GET("/api-platform/catalog/export", handler.exportAPIPlatformCatalog)
 		protected.POST("/api-platform/debugger/execute", handler.executeAPIPlatformDebugger)
 		protected.POST("/api-platform/websocket/session", handler.openAPIPlatformWebSocketSession)
 		protected.POST("/api-platform/mqtt/session", handler.executeAPIPlatformMQTTSession)
@@ -172,9 +201,11 @@ func RegisterAPIRoutes(
 		protected.GET("/data/collection/rules", handler.listDataCollectionRules)
 		protected.POST("/data/collection/rules", handler.createDataCollectionRule)
 		protected.PUT("/data/collection/rules/:id", handler.updateDataCollectionRule)
+		protected.POST("/data/collection/rules/:id/run", handler.runDataCollectionRule)
 		protected.DELETE("/data/collection/rules/:id", handler.deleteDataCollectionRule)
 		protected.GET("/data/collection/logs", handler.listDataCollectionLogs)
 		protected.GET("/data/timeseries/overview", handler.getDataTimeseriesOverview)
+		protected.GET("/data/filter-options", handler.getDataFilterOptions)
 		protected.GET("/data/query", handler.queryData)
 		protected.GET("/data/analytics", handler.getDataAnalytics)
 		protected.GET("/data/visualization", handler.getDataVisualization)
@@ -222,6 +253,7 @@ func RegisterAPIRoutes(
 		sys.GET("/session", handler.goviewGetSession)
 
 		goviewPublic.GET("/project/getData", handler.goviewGetProjectData)
+		goviewPublic.POST("/datasources/query", handler.goviewQueryDataSource)
 	}
 
 	goviewSSO := router.Group("/api/goview")
@@ -242,6 +274,9 @@ func RegisterAPIRoutes(
 		projectGroup.PUT("/publish", handler.goviewPublishProject)
 		projectGroup.POST("/upload", handler.goviewUploadFile)
 		projectGroup.POST("/save/data", handler.goviewSaveProjectData)
+
+		dataSourceGroup := goviewProtected.Group("/datasources")
+		dataSourceGroup.GET("/catalog", handler.goviewListDataSources)
 	}
 
 	router.Static("/static/uploads/goview", "./static/uploads/goview")
@@ -270,12 +305,29 @@ func RegisterAPIRoutes(
 		projectGroup.GET("/page", handler.amisGetProjectPage)
 		projectGroup.POST("/page/save", handler.amisSaveProjectPage)
 		projectGroup.POST("/page/reset", handler.amisResetProjectPage)
+
+		runtimeGroup := amisProtected.Group("/runtime")
+		runtimeGroup.GET("/dashboard", handler.amisGetDashboardRuntime)
 	}
 }
 
+// getDashboardSummary 负责一次返回当前工作空间首页所需的真实业务摘要。
+func (h *apiHandler) getDashboardSummary(c *gin.Context) {
+	summary, err := h.services.Dashboard.GetSummary(c.Request.Context())
+	if err != nil {
+		writeServiceError(c, err, http.StatusInternalServerError)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询管理控制台首页摘要成功",
+		"data":    summary,
+	})
+}
+
 // NewAuthzMiddleware 负责构造 HTTP 层使用的 Casbin 中间件。
-func NewAuthzMiddleware(enforcer *casbin.Enforcer) gin.HandlerFunc {
-	return middleware.CasbinMiddleware(enforcer)
+func NewAuthzMiddleware(enforcer *casbin.Enforcer, authService *service.AuthService) gin.HandlerFunc {
+	return middleware.CasbinMiddleware(enforcer, authService)
 }
 
 type apiHandler struct {
@@ -305,13 +357,32 @@ type refreshRequest struct {
 	RefreshToken string `json:"refresh_token" binding:"required"`
 }
 
+type logoutRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+
 type listQuery struct {
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	Keyword     string `form:"keyword"`
+	RoleCode    string `form:"roleCode"`
+	Status      string `form:"status"`
+	Category    string `form:"category"`
+	TenantCode  string `form:"tenantCode"`
+	SourceScope string `form:"sourceScope"`
+	GatewayCode string `form:"gatewayCode"`
+}
+
+type auditLogListQuery struct {
 	Page       int    `form:"page"`
 	PageSize   int    `form:"pageSize"`
 	Keyword    string `form:"keyword"`
-	RoleCode   string `form:"roleCode"`
-	Status     string `form:"status"`
-	Category   string `form:"category"`
+	Username   string `form:"username"`
+	Action     string `form:"action"`
+	Resource   string `form:"resource"`
+	Result     string `form:"result"`
+	StartAt    string `form:"startAt"`
+	EndAt      string `form:"endAt"`
 	TenantCode string `form:"tenantCode"`
 }
 
@@ -322,6 +393,19 @@ type createUserRequest struct {
 	Password    string `json:"password" binding:"required,min=8"`
 	RoleCode    string `json:"role_code" binding:"required"`
 	TenantCode  string `json:"tenant_code"`
+}
+
+type importUserItemRequest struct {
+	Username    string `json:"username" binding:"required"`
+	DisplayName string `json:"display_name" binding:"required"`
+	Email       string `json:"email"`
+	Password    string `json:"password" binding:"required,min=8"`
+	RoleCode    string `json:"role_code"`
+	TenantCode  string `json:"tenant_code"`
+}
+
+type importUsersRequest struct {
+	Users []importUserItemRequest `json:"users" binding:"required,min=1,max=100,dive"`
 }
 
 type roleRequest struct {
@@ -366,12 +450,26 @@ type templateScaffoldRequest struct {
 }
 
 type apiPlatformDebuggerExecuteRequest struct {
-	EntryID     string            `json:"entry_id" binding:"required"`
-	Method      string            `json:"method"`
-	PathParams  map[string]string `json:"path_params"`
-	QueryParams map[string]string `json:"query_params"`
-	Headers     map[string]string `json:"headers"`
-	BodyText    string            `json:"body_text"`
+	EntryID                string            `json:"entry_id" binding:"required"`
+	Method                 string            `json:"method"`
+	PathParams             map[string]string `json:"path_params"`
+	QueryParams            map[string]string `json:"query_params"`
+	Headers                map[string]string `json:"headers"`
+	BodyText               string            `json:"body_text"`
+	ConfirmDangerousAction bool              `json:"confirm_dangerous_action"`
+}
+
+// toServiceRequest 负责把 HTTP 调试参数完整映射到服务层，确保危险写操作确认不会在路由层丢失。
+func (r apiPlatformDebuggerExecuteRequest) toServiceRequest() service.APIDebuggerExecuteRequest {
+	return service.APIDebuggerExecuteRequest{
+		EntryID:                r.EntryID,
+		Method:                 r.Method,
+		PathParams:             r.PathParams,
+		QueryParams:            r.QueryParams,
+		Headers:                r.Headers,
+		BodyText:               r.BodyText,
+		ConfirmDangerousAction: r.ConfirmDangerousAction,
+	}
 }
 
 type apiPlatformRealtimeSessionRequest struct {
@@ -404,10 +502,12 @@ type deviceRequest struct {
 	Name        string `json:"name" binding:"required"`
 	ProductKey  string `json:"product_key" binding:"required"`
 	Category    string `json:"category" binding:"required"`
+	ModelCode   string `json:"model_code"`
 	TenantCode  string `json:"tenant_code"`
 	GroupName   string `json:"group_name"`
 	Tags        string `json:"tags"`
 	Status      string `json:"status"`
+	AlarmInfo   string `json:"alarm_info"`
 	Description string `json:"description"`
 }
 
@@ -415,11 +515,40 @@ type deviceControlRequest struct {
 	Command string `json:"command" binding:"required"`
 }
 
+type sceneRequest struct {
+	Name           string                   `json:"name" binding:"required"`
+	SceneCode      string                   `json:"scene_code" binding:"required"`
+	Status         string                   `json:"status"`
+	TriggerType    string                   `json:"trigger_type"`
+	TriggerSummary string                   `json:"trigger_summary"`
+	ActionSummary  string                   `json:"action_summary" binding:"required"`
+	DeviceScope    string                   `json:"device_scope"`
+	Actions        []model.SmartSceneAction `json:"actions"`
+	CreatedBy      string                   `json:"created_by"`
+}
+
+type sceneListQuery struct {
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	Keyword     string `form:"keyword"`
+	Status      string `form:"status"`
+	TriggerType string `form:"triggerType"`
+	TenantCode  string `form:"tenantCode"`
+}
+
+type sceneExecuteRequest struct {
+	TriggerSource string `json:"trigger_source"`
+	ExecutedBy    string `json:"executed_by"`
+}
+
 type deviceGatewayRequest struct {
+	GatewayCode string `json:"gateway_code"`
 	Name        string `json:"name" binding:"required"`
 	Status      string `json:"status"`
 	Host        string `json:"host" binding:"required"`
 	Port        int    `json:"port"`
+	DriverType  string `json:"driver_type"`
+	ConfigJSON  string `json:"config_json"`
 	Description string `json:"description"`
 }
 
@@ -479,6 +608,10 @@ type baasDeployExportQuery struct {
 	Type   string `form:"type" binding:"required"`
 }
 
+type apiPlatformCatalogExportQuery struct {
+	Format string `form:"format" binding:"required,oneof=json csv"`
+}
+
 type baasCollectionListQuery struct {
 	Page     int    `form:"page"`
 	PageSize int    `form:"pageSize"`
@@ -514,6 +647,7 @@ type baasSchedulerTaskRequest struct {
 	Status          string `json:"status"`
 	IntervalMinutes int    `json:"interval_minutes" binding:"required"`
 	TargetValue     string `json:"target_value"`
+	ActionValue     string `json:"action_value"`
 	ActionSummary   string `json:"action_summary"`
 	CreatedBy       string `json:"created_by"`
 }
@@ -575,6 +709,13 @@ type projectVersionRequest struct {
 	CreatedBy   string `json:"created_by"`
 }
 
+type projectVersionListQuery struct {
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	Keyword     string `form:"keyword"`
+	TriggerType string `form:"triggerType"`
+}
+
 type compareProjectVersionsQuery struct {
 	LeftVersionID  int `form:"leftVersionId" binding:"required"`
 	RightVersionID int `form:"rightVersionId" binding:"required"`
@@ -622,11 +763,12 @@ type releaseListQuery struct {
 }
 
 type dataCollectionRuleQuery struct {
-	Page       int    `form:"page"`
-	PageSize   int    `form:"pageSize"`
-	Keyword    string `form:"keyword"`
-	Status     string `form:"status"`
-	SourceType string `form:"sourceType"`
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	Keyword     string `form:"keyword"`
+	Status      string `form:"status"`
+	SourceType  string `form:"sourceType"`
+	SourceScope string `form:"sourceScope"`
 }
 
 type dataCollectionRuleRequest struct {
@@ -642,23 +784,40 @@ type dataCollectionRuleRequest struct {
 }
 
 type dataCollectionLogQuery struct {
-	Page       int    `form:"page"`
-	PageSize   int    `form:"pageSize"`
-	Keyword    string `form:"keyword"`
-	SourceType string `form:"sourceType"`
-	DeviceID   uint   `form:"deviceId"`
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	Keyword     string `form:"keyword"`
+	SourceType  string `form:"sourceType"`
+	SourceScope string `form:"sourceScope"`
+	DeviceID    uint   `form:"deviceId"`
 }
 
 type dataQueryRequest struct {
-	Page       int    `form:"page"`
-	PageSize   int    `form:"pageSize"`
-	DeviceID   uint   `form:"deviceId"`
-	SourceType string `form:"sourceType"`
-	MetricType string `form:"metricType"`
-	Keyword    string `form:"keyword"`
-	StartAt    string `form:"startAt"`
-	EndAt      string `form:"endAt"`
-	Format     string `form:"format"`
+	Page        int    `form:"page"`
+	PageSize    int    `form:"pageSize"`
+	DeviceID    uint   `form:"deviceId"`
+	SourceType  string `form:"sourceType"`
+	SourceScope string `form:"sourceScope"`
+	MetricType  string `form:"metricType"`
+	Keyword     string `form:"keyword"`
+	StartAt     string `form:"startAt"`
+	EndAt       string `form:"endAt"`
+	Format      string `form:"format"`
+}
+
+// toServiceParams 负责统一转换数据查询参数，避免查询、统计与导出口径分叉。
+func (r dataQueryRequest) toServiceParams() service.DataQueryParams {
+	return service.DataQueryParams{
+		Page:        r.Page,
+		PageSize:    r.PageSize,
+		DeviceID:    r.DeviceID,
+		SourceType:  r.SourceType,
+		SourceScope: r.SourceScope,
+		MetricType:  r.MetricType,
+		Keyword:     r.Keyword,
+		StartAt:     r.StartAt,
+		EndAt:       r.EndAt,
+	}
 }
 
 type goviewLoginRequest struct {
@@ -694,9 +853,10 @@ type amisProjectPageResetRequest struct {
 }
 
 type goviewProjectCreateRequest struct {
-	ProjectName string `json:"projectName" binding:"required"`
-	Remarks     string `json:"remarks"`
-	IndexImage  string `json:"indexImage"`
+	ProjectName  string `json:"projectName" binding:"required"`
+	Remarks      string `json:"remarks"`
+	IndexImage   string `json:"indexImage"`
+	TemplateCode string `json:"templateCode"`
 }
 
 type goviewProjectEditRequest struct {
@@ -717,6 +877,14 @@ type goviewProjectListQuery struct {
 	Limit    int `form:"limit"`
 }
 
+type goviewDataSourceQueryRequest struct {
+	ProjectID   string         `json:"projectId" binding:"required"`
+	ComponentID string         `json:"componentId"`
+	SourceCode  string         `json:"sourceCode" binding:"required"`
+	Mode        string         `json:"mode"`
+	Params      map[string]any `json:"params"`
+}
+
 func (h *apiHandler) login(c *gin.Context) {
 	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -734,6 +902,14 @@ func (h *apiHandler) login(c *gin.Context) {
 		})
 		return
 	}
+	// 登录成功后补入已验证的工作空间和用户身份，确保审计记录不依赖客户端自报租户。
+	middleware.SetAuditTenant(c, user.TenantCode)
+	c.Set(middleware.ContextClaimsKey, &auth.Claims{
+		UserID:   user.ID,
+		Username: user.Username,
+		RoleCode: user.RoleCode,
+		TokenUse: "access",
+	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "登录成功",
@@ -768,49 +944,140 @@ func (h *apiHandler) refresh(c *gin.Context) {
 	})
 }
 
+// logout 负责注销当前主平台访问令牌和刷新令牌，避免前端退出后旧令牌仍可复用。
+func (h *apiHandler) logout(c *gin.Context) {
+	claims, ok := auth.ClaimsFromContext(c.Request.Context())
+	if !ok || claims.UserID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": "缺少有效的登录会话",
+		})
+		return
+	}
+
+	var req logoutRequest
+	if c.Request.ContentLength != 0 {
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"message": "注销参数非法",
+				"error":   err.Error(),
+			})
+			return
+		}
+	}
+
+	accessToken := extractAccessToken(c)
+	result, err := h.services.Auth.Logout(c.Request.Context(), claims.UserID, accessToken, req.RefreshToken)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "退出登录成功",
+		"data":    result,
+	})
+}
+
+// getSession 负责返回数据库中的最新登录用户、工作空间和角色权限，不依赖具体业务权限。
+func (h *apiHandler) getSession(c *gin.Context) {
+	claims, ok := auth.ClaimsFromContext(c.Request.Context())
+	if !ok || claims.UserID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": "缺少有效的登录会话",
+		})
+		return
+	}
+
+	// 会话刷新必须重新读取数据库，确保账号停用、工作空间切换和角色权限编辑即时反馈到前端。
+	currentUser, err := h.services.Auth.GetSessionUser(c.Request.Context(), claims.UserID)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询当前会话成功",
+		"data":    currentUser,
+	})
+}
+
 // goviewAuthMiddleware 负责兼容 GoView Header、GoView Cookie 以及主平台 Bearer 三种鉴权来源。
 func (h *apiHandler) goviewAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var (
-			tokenString string
-			claims      *auth.Claims
-			err         error
+			claims *auth.Claims
+			err    error
 		)
 
-		// 优先读取 GoView 自己的 Header，保持原生设计器请求兼容。
-		tokenString = strings.TrimSpace(c.GetHeader("goview-token"))
-		if tokenString == "" {
-			// 若 Header 不存在，则回退到 GoView 单点登录 Cookie。
-			tokenString, _ = c.Cookie(goviewSessionCookieName)
-			tokenString = strings.TrimSpace(tokenString)
-		}
-		if tokenString == "" {
-			// 主平台入口页仍沿用 Bearer Token，这里额外兜底兼容。
-			authorization := strings.TrimSpace(c.GetHeader("Authorization"))
-			parts := strings.SplitN(authorization, " ", 2)
-			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-				tokenString = strings.TrimSpace(parts[1])
-			}
-		}
-
-		if tokenString == "" {
-			goviewFail(c, 401, "未登录或 Token 已过期")
-			c.Abort()
-			return
-		}
-
-		claims, err = h.services.Auth.ParseAccessToken(tokenString)
+		claims, err = h.resolveGoviewClaims(c)
 		if err != nil {
 			goviewFail(c, 401, "未登录或 Token 已过期")
 			c.Abort()
 			return
 		}
-
-		c.Set(middleware.ContextClaimsKey, claims)
-		c.Set("goview_user_id", claims.UserID)
-		c.Request = c.Request.WithContext(auth.WithClaims(c.Request.Context(), claims))
+		if err := h.attachSubsystemSession(c, claims, "goview_user_id"); err != nil {
+			goviewFail(c, 401, "当前登录用户、角色或工作空间已失效，请重新登录")
+			c.Abort()
+			return
+		}
 		c.Next()
 	}
+}
+
+// resolveGoviewClaims 负责统一解析 GoView Header、Cookie 或主平台 Bearer Token。
+func (h *apiHandler) resolveGoviewClaims(c *gin.Context) (*auth.Claims, error) {
+	tokenString := h.resolveGoviewToken(c)
+	if tokenString == "" {
+		return nil, fmt.Errorf("未登录或 Token 已过期")
+	}
+
+	return h.services.Auth.ParseAccessToken(c.Request.Context(), tokenString)
+}
+
+// attachSubsystemSession 负责复核子系统令牌对应的最新账号、角色和工作空间并注入请求上下文。
+func (h *apiHandler) attachSubsystemSession(c *gin.Context, claims *auth.Claims, userIDKey string) error {
+	if claims == nil || claims.UserID == 0 {
+		return fmt.Errorf("缺少有效的子系统登录用户")
+	}
+	sessionUser, err := h.services.Auth.GetSessionUser(c.Request.Context(), claims.UserID)
+	if err != nil {
+		return err
+	}
+
+	claims.RoleCode = sessionUser.RoleCode
+	c.Set(middleware.ContextClaimsKey, claims)
+	c.Set(userIDKey, claims.UserID)
+	requestContext := auth.WithClaims(c.Request.Context(), claims)
+	requestContext = service.WithSessionUser(requestContext, sessionUser)
+	c.Request = c.Request.WithContext(requestContext)
+	middleware.SetAuditTenant(c, sessionUser.TenantCode)
+	return nil
+}
+
+// resolveGoviewToken 负责读取 GoView 子系统兼容的多种 Token 来源。
+func (h *apiHandler) resolveGoviewToken(c *gin.Context) string {
+	tokenString := strings.TrimSpace(c.GetHeader("goview-token"))
+	if tokenString != "" {
+		return tokenString
+	}
+
+	if cookieToken, err := c.Cookie(goviewSessionCookieName); err == nil {
+		if tokenString = strings.TrimSpace(cookieToken); tokenString != "" {
+			return tokenString
+		}
+	}
+
+	authorization := strings.TrimSpace(c.GetHeader("Authorization"))
+	parts := strings.SplitN(authorization, " ", 2)
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return strings.TrimSpace(parts[1])
+	}
+
+	return ""
 }
 
 // amisAuthMiddleware 负责兼容 Amis Header、Amis Cookie 与主平台 Bearer 三种鉴权来源。
@@ -822,40 +1089,51 @@ func (h *apiHandler) amisAuthMiddleware() gin.HandlerFunc {
 			err         error
 		)
 
-		// 优先读取 Amis 自己的 Header，兼容子系统内部请求。
-		tokenString = strings.TrimSpace(c.GetHeader("amis-token"))
-		if tokenString == "" {
-			// 若 Header 不存在，则回退到 Amis 单点登录 Cookie。
-			tokenString, _ = c.Cookie(amisSessionCookieName)
-			tokenString = strings.TrimSpace(tokenString)
-		}
-		if tokenString == "" {
-			// 主平台入口页仍沿用 Bearer Token，这里额外兜底兼容。
-			authorization := strings.TrimSpace(c.GetHeader("Authorization"))
-			parts := strings.SplitN(authorization, " ", 2)
-			if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-				tokenString = strings.TrimSpace(parts[1])
-			}
-		}
-
+		tokenString = h.resolveAmisToken(c)
 		if tokenString == "" {
 			goviewFail(c, 401, "未登录或 Token 已过期")
 			c.Abort()
 			return
 		}
 
-		claims, err = h.services.Auth.ParseAccessToken(tokenString)
+		claims, err = h.services.Auth.ParseAccessToken(c.Request.Context(), tokenString)
 		if err != nil {
 			goviewFail(c, 401, "未登录或 Token 已过期")
 			c.Abort()
 			return
 		}
-
-		c.Set(middleware.ContextClaimsKey, claims)
-		c.Set("amis_user_id", claims.UserID)
-		c.Request = c.Request.WithContext(auth.WithClaims(c.Request.Context(), claims))
+		if err := h.attachSubsystemSession(c, claims, "amis_user_id"); err != nil {
+			goviewFail(c, 401, "当前登录用户、角色或工作空间已失效，请重新登录")
+			c.Abort()
+			return
+		}
 		c.Next()
 	}
+}
+
+// resolveAmisToken 负责统一读取 Amis 子系统会话令牌，避免内嵌 iframe 场景只依赖 Cookie。
+func (h *apiHandler) resolveAmisToken(c *gin.Context) string {
+	// 优先读取 Amis 自己的 Header，兼容子系统内部请求与开发态 iframe。
+	tokenString := strings.TrimSpace(c.GetHeader("amis-token"))
+	if tokenString != "" {
+		return tokenString
+	}
+
+	// 若 Header 不存在，则回退到 Amis 单点登录 Cookie。
+	if cookieToken, err := c.Cookie(amisSessionCookieName); err == nil {
+		if tokenString = strings.TrimSpace(cookieToken); tokenString != "" {
+			return tokenString
+		}
+	}
+
+	// 主平台入口页仍沿用 Bearer Token，这里额外兜底兼容。
+	authorization := strings.TrimSpace(c.GetHeader("Authorization"))
+	parts := strings.SplitN(authorization, " ", 2)
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return strings.TrimSpace(parts[1])
+	}
+
+	return ""
 }
 
 // goviewLogin 负责处理 GoView 原生登录请求，并同步写入 GoView 会话 Cookie。
@@ -974,6 +1252,62 @@ func (h *apiHandler) goviewGetSession(c *gin.Context) {
 	goviewOK(c, result)
 }
 
+// goviewListDataSources 负责返回 GoView 组件可选择的平台托管数据源目录。
+func (h *apiHandler) goviewListDataSources(c *gin.Context) {
+	catalog, err := h.services.Goview.ListDataSources(c.Request.Context())
+	if err != nil {
+		goviewFail(c, 500, err.Error())
+		return
+	}
+
+	goviewOK(c, catalog)
+}
+
+// goviewQueryDataSource 负责承接 GoView 组件数据源查询，发布态允许免登录只读访问。
+func (h *apiHandler) goviewQueryDataSource(c *gin.Context) {
+	var req goviewDataSourceQueryRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		goviewFail(c, 400, "GoView 数据源查询参数非法")
+		return
+	}
+	// GoView 编辑器和发布页都会高频轮询平台数据源；成功查询不逐次落审计，任一业务失败仍由中间件留痕。
+	middleware.SkipSuccessfulAudit(c)
+
+	mode := strings.TrimSpace(req.Mode)
+	if !strings.EqualFold(mode, "published") {
+		claims, err := h.resolveGoviewClaims(c)
+		if err != nil {
+			goviewFail(c, 401, "编辑态查询 GoView 数据源需要登录")
+			return
+		}
+
+		if err := h.attachSubsystemSession(c, claims, "goview_user_id"); err != nil {
+			goviewFail(c, 401, "当前登录用户、角色或工作空间已失效，请重新登录")
+			return
+		}
+		mode = "edit"
+	}
+
+	result, err := h.services.Goview.QueryDataSource(c.Request.Context(), service.GoviewDataSourceQueryInput{
+		ProjectID:   req.ProjectID,
+		ComponentID: req.ComponentID,
+		SourceCode:  req.SourceCode,
+		Mode:        mode,
+		Params:      req.Params,
+	})
+	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
+		goviewFail(c, 400, err.Error())
+		return
+	}
+
+	c.Set("audit_detail_override", fmt.Sprintf("GoView 数据源 %s | 项目 %s | 组件 %s | 模式 %s", req.SourceCode, req.ProjectID, req.ComponentID, mode))
+	goviewOK(c, result)
+}
+
 // amisCreateSSOTicket 负责为当前主平台登录用户签发一次性 Amis SSO 票据。
 func (h *apiHandler) amisCreateSSOTicket(c *gin.Context) {
 	claims, ok := auth.ClaimsFromContext(c.Request.Context())
@@ -1018,10 +1352,10 @@ func (h *apiHandler) amisSSOLogin(c *gin.Context) {
 	goviewOK(c, result)
 }
 
-// amisGetSession 负责基于 Amis Cookie 恢复当前登录会话。
+// amisGetSession 负责基于 Amis Header 或 Cookie 恢复当前登录会话。
 func (h *apiHandler) amisGetSession(c *gin.Context) {
-	tokenString, err := c.Cookie(amisSessionCookieName)
-	if err != nil || strings.TrimSpace(tokenString) == "" {
+	tokenString := h.resolveAmisToken(c)
+	if tokenString == "" {
 		goviewFail(c, 401, "当前不存在有效的 Amis 会话")
 		return
 	}
@@ -1055,6 +1389,23 @@ func (h *apiHandler) amisGetProjectPage(c *gin.Context) {
 	}
 
 	goviewOK(c, result)
+}
+
+// amisGetDashboardRuntime 负责返回当前工作空间的低代码看板真实运行态数据。
+func (h *apiHandler) amisGetDashboardRuntime(c *gin.Context) {
+	// 运行态由服务层统一按当前会话工作空间聚合，HTTP 层不接收可篡改的租户参数。
+	runtime, err := h.services.Amis.GetDashboardRuntime(c.Request.Context())
+	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
+		goviewFail(c, 500, err.Error())
+		return
+	}
+
+	// Amis Service 会把 data 合并到页面数据域，保留 runtime 包装以支持 ${runtime.*} 表达式。
+	goviewOK(c, gin.H{"runtime": runtime})
 }
 
 // amisSaveProjectPage 负责保存指定应用项目的 Amis 页面配置。
@@ -1112,9 +1463,10 @@ func (h *apiHandler) goviewCreateProject(c *gin.Context) {
 	}
 
 	project, err := h.services.Goview.CreateProject(c.Request.Context(), service.GoviewProjectCreateInput{
-		ProjectName: req.ProjectName,
-		Remarks:     req.Remarks,
-		IndexImage:  req.IndexImage,
+		ProjectName:  req.ProjectName,
+		Remarks:      req.Remarks,
+		IndexImage:   req.IndexImage,
+		TemplateCode: req.TemplateCode,
 	}, currentGoviewUserID(c))
 	if err != nil {
 		goviewFail(c, 400, err.Error())
@@ -1146,7 +1498,7 @@ func (h *apiHandler) goviewEditProject(c *gin.Context) {
 	goviewOK(c, project)
 }
 
-// goviewDeleteProject 负责软删除 GoView 项目。
+// goviewDeleteProject 负责软删除 GoView 项目并清理不可恢复的画布与缩略图。
 func (h *apiHandler) goviewDeleteProject(c *gin.Context) {
 	projectID := strings.TrimSpace(strings.Split(c.Query("ids"), ",")[0])
 	project, err := h.services.Goview.DeleteProject(c.Request.Context(), projectID, currentGoviewUserID(c))
@@ -1231,11 +1583,20 @@ func (h *apiHandler) goviewUploadFile(c *gin.Context) {
 	})
 }
 
-// goviewGetProjectData 负责为 GoView 预览页返回项目数据，保留免登录访问能力。
+// goviewGetProjectData 负责按发布状态返回项目数据，已发布项目保留免登录预览能力。
 func (h *apiHandler) goviewGetProjectData(c *gin.Context) {
 	projectID := strings.TrimSpace(c.Query("projectId"))
+	// 公共路由仅在 Token 有效时注入登录态；无 Token 仍可读取已发布项目。
+	if claims, err := h.resolveGoviewClaims(c); err == nil {
+		// 可选登录态只有在账号仍有效时才参与未发布项目读取；失效令牌按匿名访问处理。
+		_ = h.attachSubsystemSession(c, claims, "goview_user_id")
+	}
 	detail, err := h.services.Goview.GetProjectData(c.Request.Context(), projectID)
 	if err != nil {
+		if service.IsAccessError(err) {
+			goviewFail(c, 403, err.Error())
+			return
+		}
 		goviewFail(c, 404, err.Error())
 		return
 	}
@@ -1658,6 +2019,43 @@ func (h *apiHandler) createUser(c *gin.Context) {
 	})
 }
 
+// importUsers 负责通过单次事务批量导入开发者账号，并写入批次级审计摘要。
+func (h *apiHandler) importUsers(c *gin.Context) {
+	var req importUsersRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "批量导入用户参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	inputs := make([]service.CreateUserInput, 0, len(req.Users))
+	for _, user := range req.Users {
+		inputs = append(inputs, service.CreateUserInput{
+			Username:    user.Username,
+			DisplayName: user.DisplayName,
+			Email:       user.Email,
+			Password:    user.Password,
+			RoleCode:    user.RoleCode,
+			TenantCode:  user.TenantCode,
+		})
+	}
+
+	result, err := h.services.Users.BatchImportDeveloperUsers(c.Request.Context(), inputs)
+	if err != nil {
+		c.Set("audit_detail_override", fmt.Sprintf("批量导入开发者账号失败 | %s", err.Error()))
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.Set("audit_detail_override", fmt.Sprintf("批量导入开发者账号成功，共 %d 条", result.CreatedCount))
+	c.JSON(http.StatusCreated, gin.H{
+		"message": "批量导入用户成功",
+		"data":    result,
+	})
+}
+
 func (h *apiHandler) updateUserStatus(c *gin.Context) {
 	userID, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil {
@@ -1754,12 +2152,14 @@ func (h *apiHandler) listDevices(c *gin.Context) {
 	}
 
 	devices, err := h.services.Devices.ListDevices(c.Request.Context(), service.DeviceListQuery{
-		Page:       query.Page,
-		PageSize:   query.PageSize,
-		Keyword:    query.Keyword,
-		Status:     query.Status,
-		Category:   query.Category,
-		TenantCode: query.TenantCode,
+		Page:        query.Page,
+		PageSize:    query.PageSize,
+		Keyword:     query.Keyword,
+		Status:      query.Status,
+		Category:    query.Category,
+		TenantCode:  query.TenantCode,
+		SourceScope: query.SourceScope,
+		GatewayCode: query.GatewayCode,
 	})
 	if err != nil {
 		writeServiceError(c, err, http.StatusInternalServerError)
@@ -1807,10 +2207,12 @@ func (h *apiHandler) createDevice(c *gin.Context) {
 		Name:        req.Name,
 		ProductKey:  req.ProductKey,
 		Category:    req.Category,
+		ModelCode:   req.ModelCode,
 		TenantCode:  req.TenantCode,
 		GroupName:   req.GroupName,
 		Tags:        req.Tags,
 		Status:      req.Status,
+		AlarmInfo:   req.AlarmInfo,
 		Description: req.Description,
 	})
 	if err != nil {
@@ -1846,10 +2248,12 @@ func (h *apiHandler) updateDevice(c *gin.Context) {
 		Name:        req.Name,
 		ProductKey:  req.ProductKey,
 		Category:    req.Category,
+		ModelCode:   req.ModelCode,
 		TenantCode:  req.TenantCode,
 		GroupName:   req.GroupName,
 		Tags:        req.Tags,
 		Status:      req.Status,
+		AlarmInfo:   req.AlarmInfo,
 		Description: req.Description,
 	})
 	if err != nil {
@@ -1914,8 +2318,200 @@ func (h *apiHandler) deleteDevice(c *gin.Context) {
 	})
 }
 
+// listScenes 负责返回第17条场景管理 REST API 的场景分页列表。
+func (h *apiHandler) listScenes(c *gin.Context) {
+	var query sceneListQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "场景列表查询参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	scenes, err := h.services.Scenes.ListScenes(c.Request.Context(), service.SceneListQuery{
+		Page:        query.Page,
+		PageSize:    query.PageSize,
+		Keyword:     query.Keyword,
+		Status:      query.Status,
+		TriggerType: query.TriggerType,
+		TenantCode:  query.TenantCode,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusInternalServerError)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询场景列表成功",
+		"data":    scenes,
+	})
+}
+
+// listSceneExecutions 负责分页返回当前工作空间指定场景的执行历史与动作回执。
+func (h *apiHandler) listSceneExecutions(c *gin.Context) {
+	sceneID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "场景 ID 非法"})
+		return
+	}
+
+	var query listQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "场景执行记录查询参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	executions, err := h.services.Scenes.ListSceneExecutions(
+		c.Request.Context(),
+		uint(sceneID),
+		query.Page,
+		query.PageSize,
+	)
+	if err != nil {
+		writeServiceError(c, err, http.StatusInternalServerError)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询场景执行记录成功",
+		"data":    executions,
+	})
+}
+
+// createScene 负责通过 REST API 创建当前工作空间智慧家居场景。
+func (h *apiHandler) createScene(c *gin.Context) {
+	var req sceneRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "创建场景参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	scene, err := h.services.Scenes.CreateScene(c.Request.Context(), service.SceneInput{
+		Name:           req.Name,
+		SceneCode:      req.SceneCode,
+		Status:         req.Status,
+		TriggerType:    req.TriggerType,
+		TriggerSummary: req.TriggerSummary,
+		ActionSummary:  req.ActionSummary,
+		DeviceScope:    req.DeviceScope,
+		Actions:        req.Actions,
+		CreatedBy:      req.CreatedBy,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{
+		"message": "创建场景成功",
+		"data":    scene,
+	})
+}
+
+// updateScene 负责通过 REST API 更新当前工作空间智慧家居场景。
+func (h *apiHandler) updateScene(c *gin.Context) {
+	sceneID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "场景 ID 非法",
+		})
+		return
+	}
+
+	var req sceneRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "更新场景参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	scene, err := h.services.Scenes.UpdateScene(c.Request.Context(), uint(sceneID), service.SceneInput{
+		Name:           req.Name,
+		SceneCode:      req.SceneCode,
+		Status:         req.Status,
+		TriggerType:    req.TriggerType,
+		TriggerSummary: req.TriggerSummary,
+		ActionSummary:  req.ActionSummary,
+		DeviceScope:    req.DeviceScope,
+		Actions:        req.Actions,
+		CreatedBy:      req.CreatedBy,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "更新场景成功",
+		"data":    scene,
+	})
+}
+
+// deleteScene 负责通过 REST API 删除当前工作空间智慧家居场景。
+func (h *apiHandler) deleteScene(c *gin.Context) {
+	sceneID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "场景 ID 非法",
+		})
+		return
+	}
+
+	if err := h.services.Scenes.DeleteScene(c.Request.Context(), uint(sceneID)); err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "删除场景成功",
+	})
+}
+
+// executeScene 负责通过 REST API 执行当前工作空间智慧家居场景并返回执行记录。
+func (h *apiHandler) executeScene(c *gin.Context) {
+	sceneID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "场景 ID 非法",
+		})
+		return
+	}
+
+	var req sceneExecuteRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "执行场景参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	result, err := h.services.Scenes.ExecuteScene(c.Request.Context(), uint(sceneID), service.SceneExecuteInput{
+		TriggerSource: req.TriggerSource,
+		ExecutedBy:    req.ExecutedBy,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "执行场景成功",
+		"data":    result,
+	})
+}
+
 func (h *apiHandler) getDeviceGatewayOverview(c *gin.Context) {
-	overview, err := h.services.DeviceGateway.GetOverview(c.Request.Context())
+	overview, err := h.services.DeviceGateway.GetOverviewByCode(c.Request.Context(), c.Query("gatewayCode"))
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -1924,6 +2520,92 @@ func (h *apiHandler) getDeviceGatewayOverview(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"message": "查询设备接入网关成功",
 		"data":    overview,
+	})
+}
+
+func (h *apiHandler) listDeviceGateways(c *gin.Context) {
+	gateways, err := h.services.DeviceGateway.ListGateways(c.Request.Context())
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "查询设备接入网关列表成功", "data": gateways})
+}
+
+func (h *apiHandler) createDeviceGateway(c *gin.Context) {
+	var req deviceGatewayRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "创建设备接入网关参数非法", "error": err.Error()})
+		return
+	}
+
+	overview, err := h.services.DeviceGateway.CreateGateway(c.Request.Context(), service.DeviceGatewayInput{
+		GatewayCode: req.GatewayCode,
+		Name:        req.Name,
+		Status:      req.Status,
+		Host:        req.Host,
+		Port:        req.Port,
+		DriverType:  req.DriverType,
+		ConfigJSON:  req.ConfigJSON,
+		Description: req.Description,
+	})
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusCreated, gin.H{"message": "创建设备接入网关成功", "data": overview})
+}
+
+func (h *apiHandler) listDeviceGatewayEvents(c *gin.Context) {
+	var query listQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "设备接入事件查询参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	events, err := h.services.DeviceGateway.ListEvents(
+		c.Request.Context(),
+		c.Query("gatewayCode"),
+		query.PageSize,
+	)
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询设备接入事件成功",
+		"data":    events,
+	})
+}
+
+func (h *apiHandler) discoverDeviceGateway(c *gin.Context) {
+	result, err := h.services.DeviceGateway.DiscoverGateway(c.Request.Context(), c.Param("gatewayCode"))
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "执行设备自动发现成功",
+		"data":    result,
+	})
+}
+
+func (h *apiHandler) syncDeviceGateway(c *gin.Context) {
+	result, err := h.services.DeviceGateway.SyncGateway(c.Request.Context(), c.Param("gatewayCode"))
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "同步设备状态成功",
+		"data":    result,
 	})
 }
 
@@ -1950,6 +2632,8 @@ func (h *apiHandler) updateDeviceGateway(c *gin.Context) {
 		Status:      req.Status,
 		Host:        req.Host,
 		Port:        req.Port,
+		DriverType:  req.DriverType,
+		ConfigJSON:  req.ConfigJSON,
 		Description: req.Description,
 	})
 	if err != nil {
@@ -2132,6 +2816,28 @@ func (h *apiHandler) getAPIPlatformDocs(c *gin.Context) {
 	})
 }
 
+// exportAPIPlatformCatalog 负责导出与页面注册中心同源的接口清单文件。
+func (h *apiHandler) exportAPIPlatformCatalog(c *gin.Context) {
+	var query apiPlatformCatalogExportQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "接口清单导出参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	content, contentType, filename, err := h.services.APIPlatform.ExportCatalogContent(c.Request.Context(), query.Format)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+
+	c.Header("Content-Type", contentType)
+	c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	c.Data(http.StatusOK, contentType, content)
+}
+
 // executeAPIPlatformDebugger 负责执行 API 开放平台内部 REST 调试请求。
 func (h *apiHandler) executeAPIPlatformDebugger(c *gin.Context) {
 	var req apiPlatformDebuggerExecuteRequest
@@ -2143,14 +2849,7 @@ func (h *apiHandler) executeAPIPlatformDebugger(c *gin.Context) {
 		return
 	}
 
-	result, err := h.services.APIPlatform.ExecuteDebugger(c.Request.Context(), service.APIDebuggerExecuteRequest{
-		EntryID:     req.EntryID,
-		Method:      req.Method,
-		PathParams:  req.PathParams,
-		QueryParams: req.QueryParams,
-		Headers:     req.Headers,
-		BodyText:    req.BodyText,
-	})
+	result, err := h.services.APIPlatform.ExecuteDebugger(c.Request.Context(), req.toServiceRequest())
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -2215,19 +2914,89 @@ func (h *apiHandler) executeAPIPlatformMQTTSession(c *gin.Context) {
 	})
 }
 
-// initOnlineIDESession 负责校验当前登录态，并生成自动登录在线 IDE 的中转页。
-func (h *apiHandler) initOnlineIDESession(c *gin.Context) {
-	accessToken := strings.TrimSpace(c.Query("access_token"))
-	if accessToken == "" {
-		accessToken = extractAccessToken(c)
+// getOnlineIDEStatus 负责向登录用户返回在线 IDE 可用状态，避免泄露上游地址和服务器目录。
+func (h *apiHandler) getOnlineIDEStatus(c *gin.Context) {
+	configured := strings.TrimSpace(h.cfg.IDE.BaseURL) != "" && strings.TrimSpace(h.cfg.IDE.Password) != ""
+	available := false
+	statusMessage := "在线 IDE 尚未完成服务端配置"
+	if configured {
+		// 仅探测上游登录入口是否可达，不提交密码，也不向浏览器返回上游地址或错误细节。
+		probeContext, cancel := context.WithTimeout(c.Request.Context(), 3*time.Second)
+		defer cancel()
+		probeURL := strings.TrimRight(h.cfg.IDE.BaseURL, "/") + "/login"
+		request, requestErr := http.NewRequestWithContext(probeContext, http.MethodGet, probeURL, nil)
+		if requestErr == nil {
+			client := &http.Client{
+				Timeout: 3 * time.Second,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			response, responseErr := client.Do(request)
+			if responseErr == nil {
+				_ = response.Body.Close()
+				available = response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusBadRequest
+			}
+		}
+		if available {
+			statusMessage = "在线 IDE 服务可用"
+		} else {
+			statusMessage = "在线 IDE 服务暂不可达"
+		}
 	}
-	if accessToken == "" {
-		c.String(http.StatusUnauthorized, "缺少在线 IDE 访问令牌")
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询在线 IDE 配置状态成功",
+		"data": gin.H{
+			"configured":       configured,
+			"available":        available,
+			"status_message":   statusMessage,
+			"session_init_url": "/api/v1/ide/session-init",
+			"entry_label":      "服务端在线 IDE 示例工作区",
+			"sample_files": []gin.H{
+				{"path": "index.html", "label": "HTML 页面入口", "language": "HTML"},
+				{"path": "src/styles.css", "label": "CSS 样式表", "language": "CSS"},
+				{"path": "src/main.js", "label": "JavaScript 启动脚本", "language": "JavaScript"},
+				{"path": "src/App.vue", "label": "Vue.js 单文件组件", "language": "Vue.js"},
+				{"path": "src/error-demo.js", "label": "错误提示演示文件", "language": "JavaScript"},
+			},
+			"capabilities": []string{"语法高亮", "代码补全", "错误提示", "代码格式化"},
+		},
+	})
+}
+
+// createOnlineIDESessionTicket 负责为当前平台会话签发短时、一次性的在线 IDE 登录票据。
+func (h *apiHandler) createOnlineIDESessionTicket(c *gin.Context) {
+	claims, ok := auth.ClaimsFromContext(c.Request.Context())
+	if !ok || claims.UserID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": "缺少有效的登录会话",
+		})
 		return
 	}
 
-	if _, err := h.services.Auth.ParseAccessToken(accessToken); err != nil {
-		c.String(http.StatusUnauthorized, "当前登录态无效，无法打开在线 IDE")
+	ticket, err := h.services.Auth.CreateOnlineIDESessionTicket(c.Request.Context(), claims.UserID)
+	if err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"message": err.Error(),
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "签发在线 IDE 登录票据成功",
+		"data": gin.H{
+			"ticket":           ticket,
+			"session_init_url": "/api/v1/ide/session-init",
+			"expires_in":       int64(service.OnlineIDESessionTicketTTL.Seconds()),
+		},
+	})
+}
+
+// initOnlineIDESession 负责消费一次性票据，并在后端建立 code-server 同源代理会话。
+func (h *apiHandler) initOnlineIDESession(c *gin.Context) {
+	ticket := strings.TrimSpace(c.Query("ticket"))
+	if ticket == "" {
+		c.String(http.StatusUnauthorized, "缺少在线 IDE 登录票据")
 		return
 	}
 
@@ -2238,54 +3007,133 @@ func (h *apiHandler) initOnlineIDESession(c *gin.Context) {
 		return
 	}
 
-	loginURL, err := url.Parse(baseURL + "/login")
+	currentUser, err := h.services.Auth.ConsumeOnlineIDESessionTicket(c.Request.Context(), ticket)
 	if err != nil {
-		c.String(http.StatusInternalServerError, "在线 IDE 登录地址解析失败")
+		c.String(http.StatusUnauthorized, err.Error())
 		return
 	}
-	workspaceURL := baseURL + "/"
 
-	c.Header("Content-Type", "text/html; charset=utf-8")
-	c.Header("Referrer-Policy", "no-referrer")
-	c.String(http.StatusOK, fmt.Sprintf(`<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="referrer" content="no-referrer" />
-  <title>在线 IDE 自动登录中</title>
-  <style>
-    body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #f5f7fa; color: #1f2937; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    .card { width: min(520px, calc(100vw - 32px)); padding: 28px 24px; border-radius: 18px; background: #fff; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08); }
-    .title { margin: 0 0 12px; font-size: 20px; font-weight: 600; }
-    .desc { margin: 0; line-height: 1.8; color: #4b5563; }
-    .actions { margin-top: 18px; display: flex; gap: 12px; flex-wrap: wrap; }
-    .button { appearance: none; border: 0; border-radius: 10px; padding: 10px 16px; cursor: pointer; font-size: 14px; }
-    .button-primary { background: #1677ff; color: #fff; }
-    .button-default { background: #eef2ff; color: #1d4ed8; }
-  </style>
-</head>
-<body>
-  <div class="card">
-    <h1 class="title">正在进入真实在线 IDE</h1>
-    <p class="desc">系统正在使用服务端配置的默认密码自动登录公网 IDE。若浏览器阻止自动跳转，请点击下方按钮继续。</p>
-    <div class="actions">
-      <button class="button button-primary" type="button" onclick="submitLogin()">立即进入在线 IDE</button>
-      <button class="button button-default" type="button" onclick="window.location.href='%s'">直接打开 IDE 首页</button>
-    </div>
-  </div>
-  <form id="ide-login-form" action="%s" method="post" style="display:none;">
-    <input type="hidden" name="password" value="%s" />
-  </form>
-  <script>
-    function submitLogin() {
-      document.getElementById('ide-login-form').submit();
-    }
-    window.history.replaceState({}, '', '%s');
-    window.setTimeout(submitLogin, 120);
-  </script>
-</body>
-</html>`, template.HTMLEscapeString(workspaceURL), template.HTMLEscapeString(loginURL.String()), template.HTMLEscapeString(password), template.HTMLEscapeString(c.Request.URL.Path)))
+	workspacePath := strings.TrimSpace(h.cfg.IDE.WorkspacePath)
+	if workspacePath == "" {
+		workspacePath = "/home/coder/project/ide-workspace"
+	}
+	upstreamSessionCookie, err := loginOnlineIDEUpstream(c.Request.Context(), baseURL, password)
+	if err != nil {
+		c.String(http.StatusBadGateway, err.Error())
+		return
+	}
+
+	sessionID, err := h.services.Auth.CreateOnlineIDEProxySession(
+		c.Request.Context(),
+		currentUser.ID,
+		upstreamSessionCookie,
+	)
+	if err != nil {
+		c.String(http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	secureCookie := c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     onlineIDEProxySessionCookieName,
+		Value:    sessionID,
+		Path:     "/api/v1/ide/proxy/",
+		MaxAge:   int(service.OnlineIDEProxySessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   secureCookie,
+		SameSite: http.SameSiteStrictMode,
+	})
+	c.Header("Cache-Control", "no-store")
+	c.Redirect(http.StatusFound, "/api/v1/ide/proxy/?folder="+url.QueryEscape(workspacePath))
+}
+
+// loginOnlineIDEUpstream 负责由后端登录 code-server，并只返回需要代管的上游会话 Cookie。
+func loginOnlineIDEUpstream(ctx context.Context, baseURL string, password string) (string, error) {
+	loginURL, err := url.Parse(strings.TrimRight(baseURL, "/") + "/login")
+	if err != nil {
+		return "", fmt.Errorf("在线 IDE 登录地址解析失败")
+	}
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, loginURL.String(), strings.NewReader(url.Values{
+		"password": []string{password},
+	}.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("创建在线 IDE 登录请求失败: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return "", fmt.Errorf("连接在线 IDE 失败: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusMultipleChoices || response.StatusCode >= http.StatusBadRequest {
+		return "", fmt.Errorf("在线 IDE 登录失败，服务返回 HTTP %d", response.StatusCode)
+	}
+
+	for _, cookie := range response.Cookies() {
+		if cookie.Name == "code-server-session" && strings.TrimSpace(cookie.Value) != "" {
+			return cookie.Name + "=" + cookie.Value, nil
+		}
+	}
+	return "", fmt.Errorf("在线 IDE 登录失败，服务未返回有效会话")
+}
+
+// proxyOnlineIDE 负责把 code-server 资源和 WebSocket 通过平台同源路径安全转发。
+func (h *apiHandler) proxyOnlineIDE(c *gin.Context) {
+	proxySessionCookie, err := c.Request.Cookie(onlineIDEProxySessionCookieName)
+	if err != nil || strings.TrimSpace(proxySessionCookie.Value) == "" {
+		c.String(http.StatusUnauthorized, "在线 IDE 代理会话不存在，请从代码编辑器页重新进入")
+		return
+	}
+
+	proxySession, err := h.services.Auth.GetOnlineIDEProxySession(c.Request.Context(), proxySessionCookie.Value)
+	if err != nil {
+		c.String(http.StatusUnauthorized, err.Error())
+		return
+	}
+	if _, err := h.services.Auth.GetSessionUser(c.Request.Context(), proxySession.UserID); err != nil {
+		_ = h.services.Auth.DeleteOnlineIDEProxySession(c.Request.Context(), proxySessionCookie.Value)
+		c.String(http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	target, err := url.Parse(strings.TrimRight(strings.TrimSpace(h.cfg.IDE.BaseURL), "/"))
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		c.String(http.StatusServiceUnavailable, "在线 IDE 代理地址配置非法")
+		return
+	}
+
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	originalDirector := proxy.Director
+	proxy.Director = func(request *http.Request) {
+		originalDirector(request)
+		request.URL.Path = "/" + strings.TrimPrefix(c.Param("path"), "/")
+		request.URL.RawPath = ""
+		request.Host = target.Host
+		request.Header.Set("Cookie", proxySession.UpstreamCookie)
+		request.Header.Set("X-Forwarded-Host", target.Host)
+		request.Header.Set("X-Forwarded-Proto", target.Scheme)
+		if strings.EqualFold(request.Header.Get("Upgrade"), "websocket") {
+			// code-server 会校验 WebSocket Origin，代理握手必须使用上游来源。
+			request.Header.Set("Origin", target.Scheme+"://"+target.Host)
+		}
+	}
+	proxy.ModifyResponse = func(response *http.Response) error {
+		// 上游 Cookie 始终由平台后端代管，禁止透传给浏览器。
+		response.Header.Del("Set-Cookie")
+		response.Header.Set("Cache-Control", "no-store")
+		return nil
+	}
+	proxy.ErrorHandler = func(writer http.ResponseWriter, _ *http.Request, proxyErr error) {
+		http.Error(writer, "在线 IDE 代理请求失败: "+proxyErr.Error(), http.StatusBadGateway)
+	}
+	proxy.ServeHTTP(c.Writer, c.Request)
 }
 
 func (h *apiHandler) getBaaSSummary(c *gin.Context) {
@@ -2936,6 +3784,7 @@ func (h *apiHandler) createBaaSTask(c *gin.Context) {
 		Status:          req.Status,
 		IntervalMinutes: req.IntervalMinutes,
 		TargetValue:     req.TargetValue,
+		ActionValue:     req.ActionValue,
 		ActionSummary:   req.ActionSummary,
 		CreatedBy:       req.CreatedBy,
 	})
@@ -2977,6 +3826,7 @@ func (h *apiHandler) updateBaaSTask(c *gin.Context) {
 		Status:          req.Status,
 		IntervalMinutes: req.IntervalMinutes,
 		TargetValue:     req.TargetValue,
+		ActionValue:     req.ActionValue,
 		ActionSummary:   req.ActionSummary,
 		CreatedBy:       req.CreatedBy,
 	})
@@ -3039,7 +3889,7 @@ func (h *apiHandler) runBaaSTaskNow(c *gin.Context) {
 
 // getDataCollectionSummary 负责返回数据采集页顶部统计卡。
 func (h *apiHandler) getDataCollectionSummary(c *gin.Context) {
-	summary, err := h.services.Data.GetCollectionSummary(c.Request.Context())
+	summary, err := h.services.Data.GetCollectionSummary(c.Request.Context(), c.Query("sourceScope"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"message": err.Error(),
@@ -3065,11 +3915,12 @@ func (h *apiHandler) listDataCollectionRules(c *gin.Context) {
 	}
 
 	result, err := h.services.Data.ListCollectionRules(c.Request.Context(), service.DataCollectionRuleListQuery{
-		Page:       query.Page,
-		PageSize:   query.PageSize,
-		Keyword:    query.Keyword,
-		Status:     query.Status,
-		SourceType: query.SourceType,
+		Page:        query.Page,
+		PageSize:    query.PageSize,
+		Keyword:     query.Keyword,
+		Status:      query.Status,
+		SourceType:  query.SourceType,
+		SourceScope: query.SourceScope,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -3162,6 +4013,28 @@ func (h *apiHandler) updateDataCollectionRule(c *gin.Context) {
 	})
 }
 
+// runDataCollectionRule 负责立即执行指定数据采集规则并返回真实落库结果。
+func (h *apiHandler) runDataCollectionRule(c *gin.Context) {
+	ruleID, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "数据采集规则 ID 非法",
+		})
+		return
+	}
+
+	result, err := h.services.Data.RunCollectionRuleByID(c.Request.Context(), uint(ruleID))
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": result.Message,
+		"data":    result,
+	})
+}
+
 // deleteDataCollectionRule 负责删除数据采集规则。
 func (h *apiHandler) deleteDataCollectionRule(c *gin.Context) {
 	ruleID, err := strconv.ParseUint(c.Param("id"), 10, 64)
@@ -3196,11 +4069,12 @@ func (h *apiHandler) listDataCollectionLogs(c *gin.Context) {
 	}
 
 	result, err := h.services.Data.ListCollectionLogs(c.Request.Context(), service.DataCollectionLogQuery{
-		Page:       query.Page,
-		PageSize:   query.PageSize,
-		Keyword:    query.Keyword,
-		SourceType: query.SourceType,
-		DeviceID:   query.DeviceID,
+		Page:        query.Page,
+		PageSize:    query.PageSize,
+		Keyword:     query.Keyword,
+		SourceType:  query.SourceType,
+		SourceScope: query.SourceScope,
+		DeviceID:    query.DeviceID,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -3217,7 +4091,7 @@ func (h *apiHandler) listDataCollectionLogs(c *gin.Context) {
 
 // getDataTimeseriesOverview 负责返回时序数据库页总览信息。
 func (h *apiHandler) getDataTimeseriesOverview(c *gin.Context) {
-	overview, err := h.services.Data.GetTimeseriesOverview(c.Request.Context())
+	overview, err := h.services.Data.GetTimeseriesOverview(c.Request.Context(), c.DefaultQuery("sourceScope", "real"))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"message": err.Error(),
@@ -3228,6 +4102,29 @@ func (h *apiHandler) getDataTimeseriesOverview(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"message": "查询时序数据库总览成功",
 		"data":    overview,
+	})
+}
+
+// getDataFilterOptions 负责返回当前账号可见的数据来源与指标筛选项。
+func (h *apiHandler) getDataFilterOptions(c *gin.Context) {
+	var query dataQueryRequest
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"message": "数据筛选项参数非法",
+			"error":   err.Error(),
+		})
+		return
+	}
+
+	result, err := h.services.Data.GetFilterOptions(c.Request.Context(), query.SourceScope)
+	if err != nil {
+		writeServiceError(c, err, http.StatusBadRequest)
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"message": "查询数据筛选项成功",
+		"data":    result,
 	})
 }
 
@@ -3242,16 +4139,7 @@ func (h *apiHandler) queryData(c *gin.Context) {
 		return
 	}
 
-	result, err := h.services.Data.QueryTelemetry(c.Request.Context(), service.DataQueryParams{
-		Page:       query.Page,
-		PageSize:   query.PageSize,
-		DeviceID:   query.DeviceID,
-		SourceType: query.SourceType,
-		MetricType: query.MetricType,
-		Keyword:    query.Keyword,
-		StartAt:    query.StartAt,
-		EndAt:      query.EndAt,
-	})
+	result, err := h.services.Data.QueryTelemetry(c.Request.Context(), query.toServiceParams())
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -3274,14 +4162,7 @@ func (h *apiHandler) getDataAnalytics(c *gin.Context) {
 		return
 	}
 
-	result, err := h.services.Data.GetAnalytics(c.Request.Context(), service.DataQueryParams{
-		DeviceID:   query.DeviceID,
-		SourceType: query.SourceType,
-		MetricType: query.MetricType,
-		Keyword:    query.Keyword,
-		StartAt:    query.StartAt,
-		EndAt:      query.EndAt,
-	})
+	result, err := h.services.Data.GetAnalytics(c.Request.Context(), query.toServiceParams())
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -3293,7 +4174,7 @@ func (h *apiHandler) getDataAnalytics(c *gin.Context) {
 	})
 }
 
-// getDataVisualization 负责返回图表演示目录。
+// getDataVisualization 负责返回当前工作空间真实遥测驱动的图表目录。
 func (h *apiHandler) getDataVisualization(c *gin.Context) {
 	catalog, err := h.services.Data.GetVisualizationCatalog(c.Request.Context())
 	if err != nil {
@@ -3320,14 +4201,11 @@ func (h *apiHandler) exportData(c *gin.Context) {
 		return
 	}
 
-	content, contentType, fileName, err := h.services.Data.ExportTelemetry(c.Request.Context(), service.DataQueryParams{
-		DeviceID:   query.DeviceID,
-		SourceType: query.SourceType,
-		MetricType: query.MetricType,
-		Keyword:    query.Keyword,
-		StartAt:    query.StartAt,
-		EndAt:      query.EndAt,
-	}, query.Format)
+	content, contentType, fileName, err := h.services.Data.ExportTelemetry(
+		c.Request.Context(),
+		query.toServiceParams(),
+		query.Format,
+	)
 	if err != nil {
 		writeServiceError(c, err, http.StatusBadRequest)
 		return
@@ -3743,7 +4621,7 @@ func (h *apiHandler) listProjectVersions(c *gin.Context) {
 		return
 	}
 
-	var query listQuery
+	var query projectVersionListQuery
 	if err := c.ShouldBindQuery(&query); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"message": "应用版本查询参数非法",
@@ -3759,7 +4637,7 @@ func (h *apiHandler) listProjectVersions(c *gin.Context) {
 			Page:        query.Page,
 			PageSize:    query.PageSize,
 			Keyword:     query.Keyword,
-			TriggerType: query.Status,
+			TriggerType: query.TriggerType,
 		},
 	)
 	if err != nil {
@@ -4088,10 +4966,11 @@ func (h *apiHandler) serveH5Page(c *gin.Context) {
 	tpl := template.Must(template.New("h5").Parse(`<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{.Title}}</title>
-  <link rel="stylesheet" href="/amis-sdk/sdk.css">
+	  <meta charset="utf-8">
+	  <meta name="viewport" content="width=device-width,initial-scale=1">
+	  <title>{{.Title}}</title>
+	  <link rel="icon" href="data:,">
+	  <link rel="stylesheet" href="/amis-sdk/sdk.css">
   <link rel="stylesheet" href="/amis-sdk/helper.css">
   <link rel="stylesheet" href="/amis-sdk/iconfont.css">
   <style>
@@ -4336,6 +5215,13 @@ func (h *apiHandler) serveH5Page(c *gin.Context) {
       line-height: 1.55;
     }
     .smart-dashboard-card__binding { color: #1f6feb; }
+	.smart-dashboard-card__status {
+	  color: #067647;
+	  font-size: 13px;
+	  font-weight: 650;
+	  line-height: 1.5;
+	  text-align: right;
+	}
     .smart-dashboard-card__top,
     .smart-dashboard-panel__header {
       display: flex;
@@ -4365,6 +5251,43 @@ func (h *apiHandler) serveH5Page(c *gin.Context) {
       line-height: 1.4;
       white-space: normal;
     }
+	.smart-dashboard-card__location {
+	  display: flex;
+	  align-items: center;
+	  justify-content: space-between;
+	  gap: 12px;
+	  margin-top: 14px;
+	  padding-top: 12px;
+	  border-top: 1px solid #edf1f5;
+	  color: #667085;
+	  font-size: 13px;
+	}
+	.smart-dashboard-card__location strong { color: #344054; font-weight: 650; }
+	.smart-dashboard-smart-list {
+	  display: flex;
+	  flex-wrap: wrap;
+	  gap: 8px;
+	  margin-top: 16px;
+	}
+	.smart-dashboard-smart-list span {
+	  padding: 5px 9px;
+	  border-radius: 999px;
+	  background: #eef4ff;
+	  color: #175cd3;
+	  font-size: 12px;
+	}
+	.smart-dashboard-smart-trend { display: grid; gap: 8px; margin-top: 16px; }
+	.smart-dashboard-smart-trend div {
+	  display: flex;
+	  justify-content: space-between;
+	  gap: 12px;
+	  padding: 9px 11px;
+	  border-radius: 6px;
+	  background: #f7f9fc;
+	  color: #667085;
+	  font-size: 13px;
+	}
+	.smart-dashboard-smart-trend strong { color: #344054; }
     .smart-dashboard-positive { color: #079455; }
     .smart-dashboard-warning { color: #b54708; }
     .smart-dashboard-trend { display: grid; gap: 14px; margin-top: 18px; }
@@ -4500,7 +5423,7 @@ func (h *apiHandler) serveH5Page(c *gin.Context) {
           if (method !== 'GET') {
             return Promise.reject(new Error('公开 H5 仅允许读取数据'));
           }
-          return fetch('/api/v1/h5/proxy?url=' + encodeURIComponent(url), {
+          return fetch('/api/v1/h5/proxy?releaseCode=' + encodeURIComponent({{.ReleaseCode}}) + '&url=' + encodeURIComponent(url), {
             method: 'GET',
             credentials: 'include'
           }).then(function (response) {
@@ -4518,9 +5441,10 @@ func (h *apiHandler) serveH5Page(c *gin.Context) {
 
 	projectJSON := fmt.Sprintf(`{"id":%d,"name":%q,"project_code":%q}`, page.Project.ID, page.Project.Name, page.Project.ProjectCode)
 	data := gin.H{
-		"Title":   page.Project.Name,
-		"Schema":  template.JS(page.SchemaJSON),
-		"Project": template.JS(projectJSON),
+		"Title":       page.Project.Name,
+		"Schema":      template.JS(page.SchemaJSON),
+		"Project":     template.JS(projectJSON),
+		"ReleaseCode": template.JS(fmt.Sprintf("%q", page.Release.ReleaseCode)),
 	}
 
 	c.Header("Cache-Control", "no-store")
@@ -4550,15 +5474,33 @@ func (h *apiHandler) proxyH5ReadOnlyData(c *gin.Context) {
 	}
 
 	path := parsedURL.Path
+	if !isPublicH5ReadPath(path) {
+		c.JSON(http.StatusForbidden, gin.H{"message": "公开 H5 仅允许访问只读白名单接口"})
+		return
+	}
+	releaseCode := strings.TrimSpace(c.Query("releaseCode"))
+	if releaseCode == "" {
+		c.JSON(http.StatusForbidden, gin.H{"message": "公开 H5 缺少有效发布身份"})
+		return
+	}
+	page, err := h.services.Releases.GetPublishedH5Page(c.Request.Context(), releaseCode)
+	if err != nil {
+		c.JSON(http.StatusForbidden, gin.H{"message": "公开 H5 发布身份无效"})
+		return
+	}
+	publicContext := service.WithPublishedProjectAccess(c.Request.Context(), page.Project.TenantCode, page.Project.ID)
+
 	values := parsedURL.Query()
 	switch path {
 	case "/api/v1/devices", "/devices":
-		devices, err := h.services.Devices.ListDevices(c.Request.Context(), service.DeviceListQuery{
-			Page:     parseQueryInt(values.Get("page")),
-			PageSize: parseQueryInt(values.Get("pageSize")),
-			Keyword:  values.Get("keyword"),
-			Status:   values.Get("status"),
-			Category: values.Get("category"),
+		devices, err := h.services.Devices.ListDevices(publicContext, service.DeviceListQuery{
+			Page:        parseQueryInt(values.Get("page")),
+			PageSize:    parseQueryInt(values.Get("pageSize")),
+			Keyword:     values.Get("keyword"),
+			Status:      values.Get("status"),
+			Category:    values.Get("category"),
+			SourceScope: values.Get("sourceScope"),
+			GatewayCode: values.Get("gatewayCode"),
 		})
 		if err != nil {
 			writeServiceError(c, err, http.StatusBadRequest)
@@ -4566,21 +5508,21 @@ func (h *apiHandler) proxyH5ReadOnlyData(c *gin.Context) {
 		}
 		c.JSON(http.StatusOK, gin.H{"message": "查询公开设备列表成功", "data": devices})
 	case "/api/v1/data/analytics", "/data/analytics":
-		result, err := h.services.Data.GetAnalytics(c.Request.Context(), buildDataQueryParamsFromValues(values))
+		result, err := h.services.Data.GetAnalytics(publicContext, buildDataQueryParamsFromValues(values))
 		if err != nil {
 			writeServiceError(c, err, http.StatusBadRequest)
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"message": "查询公开统计分析成功", "data": result})
 	case "/api/v1/data/visualization", "/data/visualization":
-		catalog, err := h.services.Data.GetVisualizationCatalog(c.Request.Context())
+		catalog, err := h.services.Data.GetVisualizationCatalog(publicContext)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
 		}
 		c.JSON(http.StatusOK, gin.H{"message": "查询公开图表目录成功", "data": catalog})
 	case "/api/v1/data/query", "/data/query":
-		result, err := h.services.Data.QueryTelemetry(c.Request.Context(), buildDataQueryParamsFromValues(values))
+		result, err := h.services.Data.QueryTelemetry(publicContext, buildDataQueryParamsFromValues(values))
 		if err != nil {
 			writeServiceError(c, err, http.StatusBadRequest)
 			return
@@ -4588,6 +5530,19 @@ func (h *apiHandler) proxyH5ReadOnlyData(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"message": "查询公开数据成功", "data": result})
 	default:
 		c.JSON(http.StatusForbidden, gin.H{"message": "公开 H5 仅允许访问只读白名单接口"})
+	}
+}
+
+// isPublicH5ReadPath 负责在发布身份查询前快速拒绝非只读白名单路径。
+func isPublicH5ReadPath(path string) bool {
+	switch path {
+	case "/api/v1/devices", "/devices",
+		"/api/v1/data/analytics", "/data/analytics",
+		"/api/v1/data/visualization", "/data/visualization",
+		"/api/v1/data/query", "/data/query":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -4602,23 +5557,39 @@ func parseQueryInt(value string) int {
 
 func buildDataQueryParamsFromValues(values url.Values) service.DataQueryParams {
 	return service.DataQueryParams{
-		Page:       parseQueryInt(values.Get("page")),
-		PageSize:   parseQueryInt(values.Get("pageSize")),
-		DeviceID:   uint(parseQueryInt(values.Get("deviceId"))),
-		SourceType: values.Get("sourceType"),
-		MetricType: values.Get("metricType"),
-		Keyword:    values.Get("keyword"),
-		StartAt:    values.Get("startAt"),
-		EndAt:      values.Get("endAt"),
+		Page:        parseQueryInt(values.Get("page")),
+		PageSize:    parseQueryInt(values.Get("pageSize")),
+		DeviceID:    uint(parseQueryInt(values.Get("deviceId"))),
+		SourceType:  values.Get("sourceType"),
+		SourceScope: values.Get("sourceScope"),
+		MetricType:  values.Get("metricType"),
+		Keyword:     values.Get("keyword"),
+		StartAt:     values.Get("startAt"),
+		EndAt:       values.Get("endAt"),
 	}
 }
 
 func (h *apiHandler) listAuditLogs(c *gin.Context) {
-	logs, err := h.services.Audits.ListLogs(c.Request.Context(), 50)
+	var query auditLogListQuery
+	if err := c.ShouldBindQuery(&query); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "审计日志查询参数非法", "error": err.Error()})
+		return
+	}
+
+	logs, err := h.services.Audits.QueryLogs(c.Request.Context(), service.AuditLogQuery{
+		Page:       query.Page,
+		PageSize:   query.PageSize,
+		Keyword:    query.Keyword,
+		Username:   query.Username,
+		Action:     query.Action,
+		Resource:   query.Resource,
+		Result:     query.Result,
+		StartAt:    query.StartAt,
+		EndAt:      query.EndAt,
+		TenantCode: query.TenantCode,
+	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"message": err.Error(),
-		})
+		writeServiceError(c, err, http.StatusBadRequest)
 		return
 	}
 
@@ -4654,7 +5625,7 @@ func (h *apiHandler) connectDeviceStatusStream(c *gin.Context) {
 		return
 	}
 
-	claims, err := h.services.Auth.ParseAccessToken(accessToken)
+	claims, err := h.services.Auth.ParseAccessToken(c.Request.Context(), accessToken)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{
 			"message": err.Error(),
@@ -4670,6 +5641,12 @@ func (h *apiHandler) connectDeviceStatusStream(c *gin.Context) {
 		})
 		return
 	}
+	if !containsAnyPermission(sessionUser.PermissionCodes, "device.manage", "device.view") {
+		c.JSON(http.StatusForbidden, gin.H{
+			"message": "当前角色无权订阅设备状态",
+		})
+		return
+	}
 
 	conn, err := h.upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -4678,12 +5655,25 @@ func (h *apiHandler) connectDeviceStatusStream(c *gin.Context) {
 	}
 
 	h.services.DeviceStatus.PrepareConnection(conn)
-	h.services.DeviceStatus.AddClient(conn, sessionUser.TenantCode)
-	if err := h.services.DeviceStatus.SendSnapshotNow(requestContext, conn, sessionUser.TenantCode); err != nil {
+	h.services.DeviceStatus.AddClient(conn, sessionUser.TenantCode, sessionUser.ID)
+	if err := h.services.DeviceStatus.SendSnapshotNow(requestContext, conn, sessionUser.TenantCode, sessionUser.ID); err != nil {
 		h.services.DeviceStatus.RemoveClient(conn)
 		return
 	}
-	h.services.DeviceStatus.RunReadLoop(conn)
+	h.services.DeviceStatus.RunReadLoop(requestContext, conn, sessionUser.TenantCode, sessionUser.ID)
+}
+
+// containsAnyPermission 负责判断当前角色是否具备任意一个目标权限。
+func containsAnyPermission(permissionCodes []string, expectedCodes ...string) bool {
+	for _, permissionCode := range permissionCodes {
+		for _, expectedCode := range expectedCodes {
+			if permissionCode == expectedCode {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func extractAccessToken(c *gin.Context) string {

@@ -1,6 +1,6 @@
 import axios from "axios";
 
-import { useAuthStore } from "../stores/auth-store";
+import { attachAuthenticatedInterceptors } from "../lib/request";
 import type { AmisProjectPageResult, AmisSSOTicketResult, ApiResponse } from "../types/api";
 
 const amisRequest = axios.create({
@@ -9,19 +9,7 @@ const amisRequest = axios.create({
   withCredentials: true,
 });
 
-amisRequest.interceptors.request.use((config) => {
-  const { accessToken, user } = useAuthStore.getState();
-
-  if (accessToken) {
-    config.headers.Authorization = `Bearer ${accessToken}`;
-  }
-
-  if (user?.tenant_code) {
-    config.headers["X-Workspace-ID"] = user.tenant_code;
-  }
-
-  return config;
-});
+attachAuthenticatedInterceptors(amisRequest);
 
 export function createAmisSSOTicket() {
   return amisRequest
@@ -33,6 +21,15 @@ export function getAmisProjectPage(projectId: number) {
   return amisRequest
     .get<ApiResponse<AmisProjectPageResult>>("/project/page", {
       params: { projectId },
+    })
+    .then((response) => response.data.data);
+}
+
+export function saveAmisProjectPage(projectId: number, schemaJSON: string) {
+  return amisRequest
+    .post<ApiResponse<AmisProjectPageResult>>("/project/page/save", {
+      project_id: projectId,
+      schema_json: schemaJSON,
     })
     .then((response) => response.data.data);
 }

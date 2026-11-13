@@ -9,20 +9,40 @@ import (
 
 	"smart-home-system/se-system-backend/internal/model"
 
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
 // BaaSSchedulerService 负责分钟级定时任务管理与执行调度。
 type BaaSSchedulerService struct {
-	db *gorm.DB
+	db      *gorm.DB
+	redis   *redis.Client
+	devices *DeviceService
+	data    *DataService
+	scenes  *SceneService
 
 	mu      sync.Mutex
 	running bool
 }
 
 // NewBaaSSchedulerService 负责创建定时任务服务。
-func NewBaaSSchedulerService(db *gorm.DB) *BaaSSchedulerService {
-	return &BaaSSchedulerService{db: db}
+func NewBaaSSchedulerService(
+	db *gorm.DB,
+	redisClient *redis.Client,
+	dependencies ...any,
+) *BaaSSchedulerService {
+	service := &BaaSSchedulerService{db: db, redis: redisClient}
+	for _, dependency := range dependencies {
+		switch value := dependency.(type) {
+		case *DeviceService:
+			service.devices = value
+		case *DataService:
+			service.data = value
+		case *SceneService:
+			service.scenes = value
+		}
+	}
+	return service
 }
 
 // BaaSScheduledTaskListQuery 描述定时任务列表查询参数。
@@ -37,13 +57,16 @@ type BaaSScheduledTaskListQuery struct {
 // BaaSScheduledTaskItem 描述定时任务列表项。
 type BaaSScheduledTaskItem struct {
 	ID              uint    `json:"id"`
+	TenantCode      string  `json:"tenant_code"`
 	Name            string  `json:"name"`
 	TaskCode        string  `json:"task_code"`
 	TaskType        string  `json:"task_type"`
 	Status          string  `json:"status"`
 	IntervalMinutes int     `json:"interval_minutes"`
 	TargetValue     string  `json:"target_value"`
+	ActionValue     string  `json:"action_value"`
 	ActionSummary   string  `json:"action_summary"`
+	LastStatus      string  `json:"last_status"`
 	LastResult      string  `json:"last_result"`
 	RunCount        int     `json:"run_count"`
 	CreatedBy       string  `json:"created_by"`
@@ -70,6 +93,7 @@ type BaaSScheduledTaskInput struct {
 	Status          string `json:"status"`
 	IntervalMinutes int    `json:"interval_minutes"`
 	TargetValue     string `json:"target_value"`
+	ActionValue     string `json:"action_value"`
 	ActionSummary   string `json:"action_summary"`
 	CreatedBy       string `json:"created_by"`
 }
@@ -114,8 +138,12 @@ func (s *BaaSSchedulerService) ListTasks(
 ) (*BaaSScheduledTaskListResult, error) {
 	page := normalizeListPage(query.Page)
 	pageSize := normalizeListPageSize(query.PageSize)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
 
-	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{})
+	dbQuery := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{}).Where("tenant_code = ?", tenantCode)
 	keyword := strings.TrimSpace(query.Keyword)
 	if keyword != "" {
 		likeKeyword := "%" + keyword + "%"
@@ -176,7 +204,12 @@ func (s *BaaSSchedulerService) CreateTask(
 	ctx context.Context,
 	input BaaSScheduledTaskInput,
 ) (*BaaSScheduledTaskItem, error) {
-	task, err := buildBaaSScheduledTaskModel(input)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
+	task, err := s.buildBaaSScheduledTaskModel(ctx, tenantCode, input, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -195,25 +228,35 @@ func (s *BaaSSchedulerService) UpdateTask(
 	taskID uint,
 	input BaaSScheduledTaskInput,
 ) (*BaaSScheduledTaskItem, error) {
-	var task model.BaaSScheduledTask
-	if err := s.db.WithContext(ctx).First(&task, taskID).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("定时任务不存在")
-		}
-		return nil, fmt.Errorf("查询定时任务失败: %w", err)
-	}
-
-	nextTask, err := buildBaaSScheduledTaskModel(input)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
 	if err != nil {
 		return nil, err
 	}
 
+	var task model.BaaSScheduledTask
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", taskID).
+		First(&task).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			return nil, newAccessError("当前工作空间下未找到目标定时任务")
+		}
+		return nil, fmt.Errorf("查询定时任务失败: %w", err)
+	}
+
+	nextTask, err := s.buildBaaSScheduledTaskModel(ctx, tenantCode, input, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	task.TenantCode = tenantCode
 	task.Name = nextTask.Name
 	task.TaskCode = nextTask.TaskCode
 	task.TaskType = nextTask.TaskType
 	task.Status = nextTask.Status
 	task.IntervalMinutes = nextTask.IntervalMinutes
 	task.TargetValue = nextTask.TargetValue
+	task.ActionValue = nextTask.ActionValue
 	task.ActionSummary = nextTask.ActionSummary
 	task.CreatedBy = nextTask.CreatedBy
 	if task.Status == "active" {
@@ -233,8 +276,19 @@ func (s *BaaSSchedulerService) UpdateTask(
 
 // DeleteTask 负责删除定时任务。
 func (s *BaaSSchedulerService) DeleteTask(ctx context.Context, taskID uint) error {
-	if err := s.db.WithContext(ctx).Delete(&model.BaaSScheduledTask{}, taskID).Error; err != nil {
-		return fmt.Errorf("删除定时任务失败: %w", err)
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return err
+	}
+
+	result := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Delete(&model.BaaSScheduledTask{}, taskID)
+	if result.Error != nil {
+		return fmt.Errorf("删除定时任务失败: %w", result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return newAccessError("当前工作空间下未找到目标定时任务")
 	}
 	return nil
 }
@@ -244,7 +298,12 @@ func (s *BaaSSchedulerService) RunTaskNow(
 	ctx context.Context,
 	taskID uint,
 ) (*BaaSScheduledTaskItem, error) {
-	task, err := s.executeTask(ctx, taskID, time.Now(), "手动执行成功")
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
+	task, err := s.executeTask(ctx, tenantCode, taskID, time.Now(), "手动")
 	if err != nil {
 		return nil, err
 	}
@@ -254,13 +313,21 @@ func (s *BaaSSchedulerService) RunTaskNow(
 
 // GetSummary 负责返回定时任务页顶部统计信息。
 func (s *BaaSSchedulerService) GetSummary(ctx context.Context) (*BaaSSchedulerSummary, error) {
+	tenantCode, err := resolveCurrentTenantCode(ctx, s.db, s.redis)
+	if err != nil {
+		return nil, err
+	}
+
 	var total int64
-	if err := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{}).Count(&total).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{}).
+		Where("tenant_code = ?", tenantCode).
+		Count(&total).Error; err != nil {
 		return nil, fmt.Errorf("统计定时任务总数失败: %w", err)
 	}
 
 	var active int64
 	if err := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{}).
+		Where("tenant_code = ?", tenantCode).
 		Where("status = ?", "active").
 		Count(&active).Error; err != nil {
 		return nil, fmt.Errorf("统计启用定时任务数量失败: %w", err)
@@ -268,6 +335,7 @@ func (s *BaaSSchedulerService) GetSummary(ctx context.Context) (*BaaSSchedulerSu
 
 	var paused int64
 	if err := s.db.WithContext(ctx).Model(&model.BaaSScheduledTask{}).
+		Where("tenant_code = ?", tenantCode).
 		Where("status = ?", "paused").
 		Count(&paused).Error; err != nil {
 		return nil, fmt.Errorf("统计暂停定时任务数量失败: %w", err)
@@ -293,9 +361,8 @@ func (s *BaaSSchedulerService) runDueTasks(ctx context.Context, now time.Time) e
 	}
 
 	for _, task := range dueTasks {
-		if _, err := s.executeTask(ctx, task.ID, now, "自动调度执行成功"); err != nil {
-			return err
-		}
+		// 单个任务失败时已经落库失败结果，继续执行其它到期任务，避免一个坏任务阻塞全局调度。
+		_, _ = s.executeTask(ctx, task.TenantCode, task.ID, now, "自动调度")
 	}
 
 	return nil
@@ -303,21 +370,24 @@ func (s *BaaSSchedulerService) runDueTasks(ctx context.Context, now time.Time) e
 
 func (s *BaaSSchedulerService) executeTask(
 	ctx context.Context,
+	tenantCode string,
 	taskID uint,
 	executedAt time.Time,
-	result string,
+	triggerLabel string,
 ) (*model.BaaSScheduledTask, error) {
 	var task model.BaaSScheduledTask
-	if err := s.db.WithContext(ctx).First(&task, taskID).Error; err != nil {
+	if err := s.db.WithContext(ctx).
+		Where("tenant_code = ?", tenantCode).
+		Where("id = ?", taskID).
+		First(&task).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
-			return nil, fmt.Errorf("定时任务不存在")
+			return nil, newAccessError("当前工作空间下未找到目标定时任务")
 		}
 		return nil, fmt.Errorf("查询定时任务失败: %w", err)
 	}
 
 	nextRunAt := executedAt.Add(time.Duration(task.IntervalMinutes) * time.Minute).Truncate(time.Minute)
 	task.RunCount++
-	task.LastResult = result
 	task.LastRunAt = &executedAt
 	if task.Status == "active" {
 		task.NextRunAt = &nextRunAt
@@ -325,13 +395,91 @@ func (s *BaaSSchedulerService) executeTask(
 		task.NextRunAt = nil
 	}
 
+	internalCtx := withInternalTenant(ctx, tenantCode)
+	resultMessage, executeErr := s.executeTaskAction(internalCtx, task)
+	if executeErr != nil {
+		task.LastStatus = "failed"
+		task.LastResult = fmt.Sprintf("%s失败：%s", triggerLabel, executeErr.Error())
+	} else {
+		task.LastStatus = "success"
+		task.LastResult = fmt.Sprintf("%s成功：%s", triggerLabel, resultMessage)
+	}
+
 	if err := s.db.WithContext(ctx).Save(&task).Error; err != nil {
 		return nil, fmt.Errorf("更新定时任务执行状态失败: %w", err)
+	}
+	if executeErr != nil {
+		return &task, executeErr
 	}
 	return &task, nil
 }
 
-func buildBaaSScheduledTaskModel(input BaaSScheduledTaskInput) (*model.BaaSScheduledTask, error) {
+// executeTaskAction 负责按任务类型调用真实业务服务，不再用固定成功文本代替执行动作。
+func (s *BaaSSchedulerService) executeTaskAction(
+	ctx context.Context,
+	task model.BaaSScheduledTask,
+) (string, error) {
+	switch task.TaskType {
+	case "device-control":
+		if s.devices == nil {
+			return "", fmt.Errorf("设备控制执行器未初始化")
+		}
+		var device model.Device
+		if err := s.db.WithContext(ctx).
+			Where("tenant_code = ?", task.TenantCode).
+			Where("product_key = ? OR external_device_id = ?", task.TargetValue, task.TargetValue).
+			First(&device).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return "", fmt.Errorf("未找到目标设备 %s", task.TargetValue)
+			}
+			return "", fmt.Errorf("查询目标设备失败: %w", err)
+		}
+		result, err := s.devices.ControlDevice(ctx, device.ID, DeviceControlInput{Command: task.ActionValue})
+		if err != nil {
+			return "", err
+		}
+		return result.ResultMessage, nil
+	case "data-collect":
+		if s.data == nil {
+			return "", fmt.Errorf("数据采集执行器未初始化")
+		}
+		result, err := s.data.RunCollectionRuleByCode(ctx, task.TargetValue)
+		if err != nil {
+			return "", err
+		}
+		return result.Message, nil
+	case "scene-trigger":
+		if s.scenes == nil {
+			return "", fmt.Errorf("场景执行器未初始化")
+		}
+		var scene model.SmartScene
+		if err := s.db.WithContext(ctx).
+			Where("tenant_code = ? AND scene_code = ?", task.TenantCode, task.TargetValue).
+			First(&scene).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return "", fmt.Errorf("未找到目标场景 %s", task.TargetValue)
+			}
+			return "", fmt.Errorf("查询目标场景失败: %w", err)
+		}
+		result, err := s.scenes.ExecuteScene(ctx, scene.ID, SceneExecuteInput{
+			TriggerSource: "scheduler",
+			ExecutedBy:    task.CreatedBy,
+		})
+		if err != nil {
+			return "", err
+		}
+		return result.Message, nil
+	default:
+		return "", fmt.Errorf("不支持的定时任务类型")
+	}
+}
+
+func (s *BaaSSchedulerService) buildBaaSScheduledTaskModel(
+	ctx context.Context,
+	tenantCode string,
+	input BaaSScheduledTaskInput,
+	currentTaskID uint,
+) (*model.BaaSScheduledTask, error) {
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
 		return nil, fmt.Errorf("任务名称不能为空")
@@ -350,7 +498,8 @@ func buildBaaSScheduledTaskModel(input BaaSScheduledTaskInput) (*model.BaaSSched
 
 	status := normalizeSchedulerStatus(input.Status)
 	if status == "" {
-		status = "active"
+		// 缺省配置保持暂停，避免漏传状态后自动控制真实设备。
+		status = "paused"
 	}
 
 	intervalMinutes := input.IntervalMinutes
@@ -359,6 +508,34 @@ func buildBaaSScheduledTaskModel(input BaaSScheduledTaskInput) (*model.BaaSSched
 	}
 
 	targetValue := strings.TrimSpace(input.TargetValue)
+	if targetValue == "" {
+		return nil, fmt.Errorf("目标对象不能为空")
+	}
+	actionValue := strings.TrimSpace(input.ActionValue)
+	if taskType == "device-control" && actionValue == "" {
+		return nil, fmt.Errorf("设备定时控制必须选择控制动作")
+	}
+	if taskType == "device-control" {
+		var device model.Device
+		if err := s.db.WithContext(ctx).
+			Where("tenant_code = ?", tenantCode).
+			Where("product_key = ? OR external_device_id = ?", targetValue, targetValue).
+			First(&device).Error; err != nil {
+			if err == gorm.ErrRecordNotFound {
+				return nil, fmt.Errorf("当前工作空间下未找到目标设备")
+			}
+			return nil, fmt.Errorf("查询定时控制目标失败: %w", err)
+		}
+		if s.devices == nil {
+			return nil, fmt.Errorf("设备控制执行器未初始化")
+		}
+		if err := s.devices.ensureDeviceControlAvailable(ctx, device); err != nil {
+			return nil, fmt.Errorf("目标设备不可执行定时控制: %w", err)
+		}
+		if err := s.devices.ensureDeviceAccess(ctx, tenantCode, device.ID, deviceAccessLevelControl); err != nil {
+			return nil, fmt.Errorf("当前账号无权配置目标设备的定时控制: %w", err)
+		}
+	}
 	actionSummary := strings.TrimSpace(input.ActionSummary)
 	if actionSummary == "" {
 		actionSummary = "执行预定义的分钟级自动化任务"
@@ -370,13 +547,30 @@ func buildBaaSScheduledTaskModel(input BaaSScheduledTaskInput) (*model.BaaSSched
 		nextRunAt = &computed
 	}
 
+	var duplicateCount int64
+	query := s.db.WithContext(ctx).
+		Model(&model.BaaSScheduledTask{}).
+		Where("tenant_code = ?", tenantCode).
+		Where("task_code = ?", taskCode)
+	if currentTaskID > 0 {
+		query = query.Where("id <> ?", currentTaskID)
+	}
+	if err := query.Count(&duplicateCount).Error; err != nil {
+		return nil, fmt.Errorf("检查定时任务编码唯一性失败: %w", err)
+	}
+	if duplicateCount > 0 {
+		return nil, fmt.Errorf("当前工作空间下定时任务编码已存在，请更换后重试")
+	}
+
 	return &model.BaaSScheduledTask{
+		TenantCode:      tenantCode,
 		Name:            name,
 		TaskCode:        taskCode,
 		TaskType:        taskType,
 		Status:          status,
 		IntervalMinutes: intervalMinutes,
 		TargetValue:     targetValue,
+		ActionValue:     actionValue,
 		ActionSummary:   actionSummary,
 		CreatedBy:       strings.TrimSpace(input.CreatedBy),
 		NextRunAt:       nextRunAt,
@@ -416,13 +610,16 @@ func toBaaSScheduledTaskItem(task model.BaaSScheduledTask) BaaSScheduledTaskItem
 
 	return BaaSScheduledTaskItem{
 		ID:              task.ID,
+		TenantCode:      task.TenantCode,
 		Name:            task.Name,
 		TaskCode:        task.TaskCode,
 		TaskType:        task.TaskType,
 		Status:          task.Status,
 		IntervalMinutes: task.IntervalMinutes,
 		TargetValue:     task.TargetValue,
+		ActionValue:     task.ActionValue,
 		ActionSummary:   task.ActionSummary,
+		LastStatus:      task.LastStatus,
 		LastResult:      task.LastResult,
 		RunCount:        task.RunCount,
 		CreatedBy:       task.CreatedBy,
